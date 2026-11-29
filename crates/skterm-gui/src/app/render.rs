@@ -1,10 +1,6 @@
-//! Frame rendering: window title upkeep, pane collection, and agent-panel state.
+//! Frame rendering: pane collection, tab bar state, and agent-panel state.
 
 use super::events::SCROLLBAR_FADE_AFTER;
-#[cfg(target_os = "macos")]
-use super::macos::{
-    center_macos_window_title, get_nswindow, set_macos_tab_label, style_macos_tab_bar,
-};
 use super::menu::{build_context_menu, build_top_dropdown_menu};
 use super::App;
 use skterm_render::{AgentPanelState, PaneRenderItem, RenderSurfaceOutcome, TabItem};
@@ -63,7 +59,7 @@ impl App {
                 && session
                     .workspace
                     .active_tab()
-                    .is_some_and(|t| t.is_synchronized_output_active())
+                    .is_some_and(|t| t.should_defer_for_synchronized_output())
             {
                 session.pacer.defer();
                 return;
@@ -73,43 +69,6 @@ impl App {
 
             if self.editing_agent_pane.is_none() {
                 session.update_ime_position(tab_bar_h, &self.ime_preedit);
-            }
-
-            let configured_shell = self
-                .config_manager
-                .current_config
-                .terminal
-                .shell
-                .as_ref()
-                .map(|s| s.program.as_str());
-            let _ = session.refresh_tab_label(configured_shell);
-
-            if session.workspace.active_tab().is_some() {
-                let win_title = if session.cached_window_title.is_empty() {
-                    "skTerm".to_string()
-                } else {
-                    session.cached_window_title.clone()
-                };
-                if session.window.title() != win_title {
-                    session.window.set_title(&win_title);
-                    #[cfg(target_os = "macos")]
-                    {
-                        let win_ptr = get_nswindow(&session.window);
-                        if !session.cached_tab_label.is_empty() {
-                            unsafe {
-                                set_macos_tab_label(
-                                    win_ptr,
-                                    &session.cached_tab_label,
-                                    &session.cached_tab_tooltip,
-                                );
-                            }
-                        }
-                        unsafe {
-                            center_macos_window_title(win_ptr);
-                            style_macos_tab_bar(win_ptr);
-                        }
-                    }
-                }
             }
 
             let show_prompt_marks = self
@@ -129,15 +88,7 @@ impl App {
                     } else {
                         tab.title.clone()
                     };
-                    let tab_progress = tab
-                        .active_terminal()
-                        .and_then(|t| t.state.progress)
-                        .or_else(|| {
-                            tab.root
-                                .all_leaf_ids()
-                                .into_iter()
-                                .find_map(|pid| tab.root.find_terminal(pid)?.state.progress)
-                        });
+                    let tab_progress = tab.tab_progress();
                     TabItem {
                         title,
                         is_active: idx == session.workspace.active_tab_idx,
@@ -301,7 +252,7 @@ impl App {
                 >,
             ) {
                 Ok(RenderSurfaceOutcome::Presented) => {
-                    session.is_occluded = false;
+                    session.clear_occlusion();
                     session.mark_frame_start_at(frame_start);
                     if let Some(active_tab) = session.workspace.active_tab_mut() {
                         for (id, _) in &pane_rects {
@@ -315,13 +266,14 @@ impl App {
                     }
                 }
                 Ok(RenderSurfaceOutcome::Reconfigured) | Ok(RenderSurfaceOutcome::Timeout) => {
-                    session.pacer.schedule_retry(frame_start);
+                    session.pacer.schedule_retry(Instant::now());
                 }
                 Ok(RenderSurfaceOutcome::Occluded) => {
-                    session.is_occluded = true;
+                    let _ = session.on_surface_occluded(Instant::now());
                 }
                 Err(e) => {
                     warn!("Render error on session {:?}: {:?}", window_id, e);
+                    session.pacer.schedule_retry(Instant::now());
                 }
             }
         }

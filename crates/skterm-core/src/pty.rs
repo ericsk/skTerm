@@ -49,6 +49,7 @@ pub struct PtyProcess {
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     event_rx: Receiver<PtyEvent>,
+    wakeup_cb: Option<Arc<dyn Fn() + Send + Sync>>,
     has_exited: Arc<std::sync::atomic::AtomicBool>,
     /// Rate-limits the `waitpid` backstop in [`PtyProcess::is_alive`].
     last_liveness_probe: Mutex<Instant>,
@@ -282,6 +283,7 @@ impl PtyProcess {
             bounded(EVENT_QUEUE_DEPTH);
 
         let wakeup_cb = options.wakeup_cb;
+        let wakeup_cb_thread = wakeup_cb.clone();
         let has_exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let has_exited_thread = has_exited.clone();
 
@@ -302,7 +304,7 @@ impl PtyProcess {
                                 .and_then(|mut c| c.try_wait().ok().flatten())
                                 .map(|status| status.exit_code());
                             let _ = event_tx.send(PtyEvent::Exit(exit_code));
-                            if let Some(ref cb) = wakeup_cb {
+                            if let Some(ref cb) = wakeup_cb_thread {
                                 cb();
                             }
                             break;
@@ -311,9 +313,12 @@ impl PtyProcess {
                             if event_tx.send(PtyEvent::Output(buf[..n].to_vec())).is_err() {
                                 break;
                             }
-                            if let Some(ref cb) = wakeup_cb {
+                            if let Some(ref cb) = wakeup_cb_thread {
                                 cb();
                             }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                            continue;
                         }
                         Err(e) => {
                             error!("PTY read error: {:?}", e);
@@ -324,7 +329,7 @@ impl PtyProcess {
                                 .and_then(|mut c| c.try_wait().ok().flatten())
                                 .map(|status| status.exit_code());
                             let _ = event_tx.send(PtyEvent::Exit(exit_code));
-                            if let Some(ref cb) = wakeup_cb {
+                            if let Some(ref cb) = wakeup_cb_thread {
                                 cb();
                             }
                             break;
@@ -338,6 +343,7 @@ impl PtyProcess {
             writer,
             child,
             event_rx,
+            wakeup_cb,
             has_exited,
             last_liveness_probe: Mutex::new(Instant::now()),
             pid,
@@ -359,6 +365,18 @@ impl PtyProcess {
     /// Non-blocking try to read an event from the reader thread.
     pub fn try_recv(&self) -> Option<PtyEvent> {
         self.event_rx.try_recv().ok()
+    }
+
+    /// Returns `true` if unread PTY events remain buffered in the channel.
+    pub fn has_pending_events(&self) -> bool {
+        !self.event_rx.is_empty()
+    }
+
+    /// Re-trigger the configured wakeup callback, if any.
+    pub fn notify_wakeup(&self) {
+        if let Some(ref cb) = self.wakeup_cb {
+            cb();
+        }
     }
 
     /// Resize the master PTY window size (character grid only, pixel size = 0).

@@ -1017,6 +1017,36 @@ impl FrameProfiler {
     }
 }
 
+/// Select the preferred wgpu surface presentation mode and maximum frame latency.
+///
+/// On macOS, `CAMetalLayer` is always composited by WindowServer. Using
+/// `PresentMode::Immediate` (`displaySyncEnabled = NO`) with a 2-drawable pool
+/// (`desired_maximum_frame_latency = 1`) risks unsynced mid-refresh presents and
+/// synchronous `nextDrawable` stalls during output bursts. `PresentMode::AutoVsync`
+/// (resolving to Metal `Fifo`, `displaySyncEnabled = YES`) with
+/// `desired_maximum_frame_latency = 2` (`maximumDrawableCount = 3`) matches
+/// `PreferencesWindow` and keeps idle-to-keystroke latency at 0 extra frames
+/// while presenting reliably under macOS WindowServer compositing.
+pub fn select_surface_present_config(
+    supported_modes: &[PresentMode],
+    is_macos: bool,
+) -> (PresentMode, u32) {
+    if is_macos {
+        (PresentMode::AutoVsync, 2)
+    } else {
+        let present_mode = if supported_modes.contains(&PresentMode::Mailbox) {
+            PresentMode::Mailbox
+        } else if supported_modes.contains(&PresentMode::AutoNoVsync) {
+            PresentMode::AutoNoVsync
+        } else if supported_modes.contains(&PresentMode::Immediate) {
+            PresentMode::Immediate
+        } else {
+            PresentMode::AutoVsync
+        };
+        (present_mode, 1)
+    }
+}
+
 impl TermRenderer {
     pub async fn new(window: Arc<Window>, font_size_pt: f32) -> anyhow::Result<Self> {
         Self::new_with_font(window, font_size_pt, "Menlo", &[]).await
@@ -1073,23 +1103,12 @@ impl TermRenderer {
             .find(|f| !f.is_srgb())
             .unwrap_or(surface_caps.formats[0]);
 
-        // Prioritize non-blocking, low-latency presentation modes for maximum typing smoothness
-        let present_mode = if surface_caps.present_modes.contains(&PresentMode::Mailbox) {
-            PresentMode::Mailbox
-        } else if surface_caps
-            .present_modes
-            .contains(&PresentMode::AutoNoVsync)
-        {
-            PresentMode::AutoNoVsync
-        } else if surface_caps.present_modes.contains(&PresentMode::Immediate) {
-            PresentMode::Immediate
-        } else {
-            PresentMode::AutoVsync
-        };
+        let (present_mode, desired_maximum_frame_latency) =
+            select_surface_present_config(&surface_caps.present_modes, cfg!(target_os = "macos"));
 
         info!(
-            "Surface present mode selected: {:?} (supported: {:?})",
-            present_mode, surface_caps.present_modes
+            "Surface present mode selected: {:?} (latency: {}, supported: {:?})",
+            present_mode, desired_maximum_frame_latency, surface_caps.present_modes
         );
 
         let config = SurfaceConfiguration {
@@ -1101,7 +1120,7 @@ impl TermRenderer {
             present_mode,
             alpha_mode: CompositeAlphaMode::Auto,
             view_formats: vec![],
-            desired_maximum_frame_latency: 1,
+            desired_maximum_frame_latency,
         };
 
         surface.configure(&device, &config);

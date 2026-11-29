@@ -132,7 +132,7 @@ impl App {
                 let hovered = hit_test_dropdown_menu(&menu, scale, mx, my);
                 if session.menu_hovered_idx != hovered {
                     session.menu_hovered_idx = hovered;
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
 
@@ -150,7 +150,7 @@ impl App {
                 session.top_right_hover = in_zone;
                 session.ai_btn_hovered = over_ai;
                 session.prefs_btn_hovered = over_prefs;
-                session.window.request_redraw();
+                session.request_redraw();
             }
 
             // 0.4 Handling Scrollbar Dragging
@@ -168,7 +168,7 @@ impl App {
                                 ((1.0 - progress) * scrollback_len as f32).round() as usize;
                             active_buf.scroll_offset = new_offset.min(scrollback_len);
                             session.last_scroll_time = Some(Instant::now());
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -192,7 +192,7 @@ impl App {
                     session.last_drag_reflow = Instant::now();
                     session.sync_all_pane_sizes(tab_bar_h);
                 }
-                session.window.request_redraw();
+                session.request_redraw();
                 return;
             }
 
@@ -215,7 +215,7 @@ impl App {
                     session.last_drag_reflow = Instant::now();
                     session.sync_all_pane_sizes(tab_bar_h);
                 }
-                session.window.request_redraw();
+                session.request_redraw();
                 return;
             }
 
@@ -263,7 +263,7 @@ impl App {
                             term.grid_mut()
                                 .active_mut()
                                 .extend_selection_to(anchor, (row, col));
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -272,7 +272,7 @@ impl App {
                     if session.hovered_hyperlink.take().is_some()
                         | session.hovered_url.take().is_some()
                     {
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     session.window.set_cursor(CursorIcon::Pointer);
                     return;
@@ -331,14 +331,14 @@ impl App {
 
                 if over_scrollbar_pane != session.hovered_scrollbar_pane {
                     session.hovered_scrollbar_pane = over_scrollbar_pane;
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
 
                 if session.hovered_scrollbar_pane.is_some() {
                     if session.hovered_hyperlink.take().is_some()
                         | session.hovered_url.take().is_some()
                     {
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     session.window.set_cursor(CursorIcon::Default);
                     return;
@@ -426,7 +426,7 @@ impl App {
                         }
                     }
                     if hover_changed {
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
 
                     if is_link_modifier && session.hovered_url.is_some() {
@@ -439,7 +439,7 @@ impl App {
                     if session.hovered_hyperlink.take().is_some()
                         | session.hovered_url.take().is_some()
                     {
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     session.window.set_cursor_visible(true);
                 }
@@ -496,19 +496,19 @@ impl App {
                     if let Some(idx) = hit_test_dropdown_menu(&menu, scale, mx, my) {
                         session.menu_open = false;
                         session.menu_hovered_idx = None;
-                        session.window.request_redraw();
+                        session.request_redraw();
                         if let Some(Some(act)) = actions.get(idx) {
                             menu_action_to_run = Some(*act);
                         }
                     } else if is_on_btn {
                         session.menu_open = false;
                         session.menu_hovered_idx = None;
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     } else {
                         session.menu_open = false;
                         session.menu_hovered_idx = None;
-                        session.window.request_redraw();
+                        session.request_redraw();
                         if mx >= menu.x && mx <= menu.x + menu.width && my >= menu.y {
                             return;
                         }
@@ -518,7 +518,7 @@ impl App {
                     // it will fall through to open the context menu at the new click position.
                     session.menu_open = false;
                     session.menu_hovered_idx = None;
-                    session.window.request_redraw();
+                    session.request_redraw();
                     if is_on_btn {
                         return;
                     }
@@ -573,7 +573,7 @@ impl App {
                             session.menu_open = true;
                             session.menu_is_context = false;
                             session.menu_hovered_idx = None;
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -679,7 +679,7 @@ impl App {
                             session.menu_open = !session.menu_open;
                             session.menu_is_context = false;
                             session.menu_hovered_idx = None;
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                     TabAction::NewTab => {
@@ -692,10 +692,10 @@ impl App {
                                 .new_tab_with_options(24, 80, scrollback, pty_opts);
                             session.last_tab_label_refresh = None;
                         }
-                        let new_tab_bar_h = self.get_tab_bar_height();
+                        let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                         if let Some(session) = self.sessions.get_mut(&window_id) {
                             session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                     TabAction::CloseTab(idx) => {
@@ -711,10 +711,10 @@ impl App {
                                 event_loop.exit();
                             }
                         } else {
-                            let new_tab_bar_h = self.get_tab_bar_height();
+                            let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                             if let Some(session) = self.sessions.get_mut(&window_id) {
                                 session.sync_all_pane_sizes(new_tab_bar_h);
-                                session.window.request_redraw();
+                                session.request_redraw();
                             }
                         }
                     }
@@ -722,7 +722,7 @@ impl App {
                         if let Some(session) = self.sessions.get_mut(&window_id) {
                             session.workspace.select_tab(idx);
                             session.last_tab_label_refresh = None;
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -808,7 +808,7 @@ impl App {
                         let _ = term.write_to_pty(agent_cmd);
                     }
                 }
-                session.window.request_redraw();
+                session.request_redraw();
             }
             if self.editing_agent_pane.is_some() {
                 self.commit_agent_label_edit();
@@ -861,28 +861,30 @@ impl App {
                     self.editing_agent_pane = Some(card);
                     self.editing_agent_text = current;
                     self.editing_agent_cursor = self.editing_agent_text.chars().count();
-                    if let Some(s) = self.sessions.get(&window_id) {
-                        #[cfg(target_os = "macos")]
+                    #[cfg(target_os = "macos")]
+                    {
+                        if let Some((win, logical_x, logical_y, logical_w)) =
+                            self.sessions.get(&window_id).map(|s| {
+                                // Position the native field over the card's
+                                // title row using the same layout the panel
+                                // was drawn with, converted back to points.
+                                let scale = s.renderer.scale_factor as f64;
+                                let (logical_x, logical_y, logical_w) =
+                                    match s.agent_panel_layout(tab_bar_h) {
+                                        Some(panel) => {
+                                            let card = panel.card_rect(idx);
+                                            (
+                                                (card.x as f64) / scale + 24.0,
+                                                (card.y as f64) / scale + 7.0,
+                                                (((card.w as f64) / scale) - 34.0).max(90.0),
+                                            )
+                                        }
+                                        None => (24.0, 24.0, 90.0),
+                                    };
+                                (s.window.clone(), logical_x, logical_y, logical_w)
+                            })
                         {
-                            // Position the native field over the card's
-                            // title row using the same layout the panel
-                            // was drawn with, converted back to points.
-                            let scale = s.renderer.scale_factor as f64;
-                            let (logical_x, logical_y, logical_w) =
-                                match s.agent_panel_layout(tab_bar_h) {
-                                    Some(panel) => {
-                                        let card = panel.card_rect(idx);
-                                        (
-                                            (card.x as f64) / scale + 24.0,
-                                            (card.y as f64) / scale + 7.0,
-                                            (((card.w as f64) / scale) - 34.0).max(90.0),
-                                        )
-                                    }
-                                    None => (24.0, 24.0, 90.0),
-                                };
                             let logical_h = 22.0;
-                            let win = s.window.clone();
-                            let _ = s;
                             self.macos_editor.open_for_card(
                                 &win,
                                 card,
@@ -892,23 +894,25 @@ impl App {
                                 logical_w,
                                 logical_h,
                             );
-                            win.request_redraw();
+                            if let Some(s) = self.sessions.get_mut(&window_id) {
+                                s.request_redraw();
+                            }
                         }
-                        #[cfg(not(target_os = "macos"))]
-                        {
-                            let scale = s.renderer.scale_factor as f64;
-                            let (mx, my) = s.mouse_pos;
-                            let logical_pos = LogicalPosition::new(
-                                (mx as f64 / scale).max(16.0),
-                                (my as f64 / scale) + 12.0,
-                            );
-                            let logical_size = LogicalSize::new(180.0, 22.0);
-                            s.window.set_ime_cursor_area(
-                                Position::Logical(logical_pos),
-                                Size::Logical(logical_size),
-                            );
-                            s.window.request_redraw();
-                        }
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(s) = self.sessions.get_mut(&window_id) {
+                        let scale = s.renderer.scale_factor as f64;
+                        let (mx, my) = s.mouse_pos;
+                        let logical_pos = LogicalPosition::new(
+                            (mx as f64 / scale).max(16.0),
+                            (my as f64 / scale) + 12.0,
+                        );
+                        let logical_size = LogicalSize::new(180.0, 22.0);
+                        s.window.set_ime_cursor_area(
+                            Position::Logical(logical_pos),
+                            Size::Logical(logical_size),
+                        );
+                        s.request_redraw();
                     }
                     return;
                 }
@@ -947,10 +951,10 @@ impl App {
                         }
                     }
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(target_wid);
                 if let Some(target_session) = self.sessions.get_mut(&target_wid) {
                     target_session.sync_all_pane_sizes(new_tab_bar_h);
-                    target_session.window.request_redraw();
+                    target_session.request_redraw();
                 }
                 if self.sidebar_open {
                     self.refresh_agent_cache();
@@ -1133,7 +1137,7 @@ impl App {
                                                 drag_offset_y,
                                             });
                                             session.last_scroll_time = Some(Instant::now());
-                                            session.window.request_redraw();
+                                            session.request_redraw();
                                             break;
                                         }
                                     }
@@ -1185,7 +1189,7 @@ impl App {
                             }
                             if handled_by_protocol {
                                 session.sync_focus_events();
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 return;
                             }
                         }
@@ -1226,7 +1230,7 @@ impl App {
                                             ));
                                     }
                                 }
-                                session.window.request_redraw();
+                                session.request_redraw();
                             }
                         }
                     }
@@ -1238,7 +1242,7 @@ impl App {
                         if let Some(tab) = session.workspace.active_tab_mut() {
                             if let Some(terminal) = tab.active_terminal_mut() {
                                 terminal.grid_mut().active_mut().selection = None;
-                                session.window.request_redraw();
+                                session.request_redraw();
                             }
                         }
                     }
@@ -1246,7 +1250,7 @@ impl App {
                     session.selection_anchor = None;
                     if session.dragging_scrollbar.is_some() {
                         session.dragging_scrollbar = None;
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     // Both drags throttle their reflow while the button is
                     // held (see `RESIZE_REFLOW_DEBOUNCE`), so these two
@@ -1255,12 +1259,12 @@ impl App {
                     if session.dragging_sidebar {
                         session.dragging_sidebar = false;
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     if session.dragging_splitter.is_some() {
                         session.dragging_splitter = None;
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             } else if state == ElementState::Pressed
@@ -1309,7 +1313,7 @@ impl App {
                         }
                         if handled_by_protocol {
                             session.sync_focus_events();
-                            session.window.request_redraw();
+                            session.request_redraw();
                             return;
                         }
                     }
@@ -1343,7 +1347,7 @@ impl App {
                         session.menu_is_context = true;
                         session.menu_anchor = (mx, my);
                         session.menu_hovered_idx = None;
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -1451,7 +1455,7 @@ impl App {
                                 .active_mut()
                                 .scroll_display(lines_y as isize);
                             session.last_scroll_time = Some(Instant::now());
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }

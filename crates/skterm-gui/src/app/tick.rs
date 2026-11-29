@@ -58,7 +58,12 @@ impl App {
         }
 
         // 2. Poll all sessions for PTY output and dead sessions
-        let tab_bar_h = self.get_tab_bar_height();
+        let tab_bar_style = self
+            .config_manager
+            .current_config
+            .window
+            .tab_bar_style
+            .clone();
         let mut dead_sessions = Vec::new();
         let now = Instant::now();
         // Earliest moment at which we have timed work to do. `None` means "sleep
@@ -96,25 +101,35 @@ impl App {
                 if all_dead {
                     dead_sessions.push(*id);
                     continue;
-                } else {
-                    session.sync_all_pane_sizes(tab_bar_h);
-                    session.request_redraw();
                 }
-            } else {
-                let outcome = session.workspace.poll_all_ptys();
-                if outcome.any_output {
-                    session.flush_osc52_clipboard(self.clipboard.as_ref(), &osc52_policy);
-                }
-                if outcome.any_output && active_session != Some(*id) {
-                    session.mark_unseen_output();
-                }
-                if outcome.program_status_changed {
-                    session.last_tab_label_refresh = None;
-                    any_program_status_changed = true;
-                }
-                if outcome.needs_redraw() {
-                    session.request_output_redraw();
-                }
+                let session_tab_bar_h = super::compute_tab_bar_height(
+                    tab_bar_style.as_str(),
+                    session.workspace.tabs.len(),
+                    session.renderer.scale_factor,
+                );
+                session.sync_all_pane_sizes(session_tab_bar_h);
+                session.request_redraw();
+            }
+
+            let outcome = session.workspace.poll_all_ptys();
+            if outcome.any_output {
+                session.flush_osc52_clipboard(self.clipboard.as_ref(), &osc52_policy);
+            }
+            if outcome.any_output && active_session != Some(*id) {
+                session.mark_unseen_output();
+            }
+            if outcome.program_status_changed {
+                session.last_tab_label_refresh = None;
+                any_program_status_changed = true;
+            }
+            if outcome.needs_redraw() {
+                session.request_output_redraw();
+            }
+
+            // Release any bounded transient-occlusion retry that has come due, or
+            // arm the event loop for its upcoming deadline.
+            if let Some(due) = session.poll_occlusion_retry(now) {
+                arm(due);
             }
 
             // Advance active Kitty Graphics animations across visible panes when not occluded
@@ -150,14 +165,21 @@ impl App {
             }
 
             if let Some((label, win_title, tooltip)) = session.refresh_tab_label(configured_shell) {
-                if session.window.title() != win_title {
-                    session.window.set_title(&win_title);
+                let effective_title = if win_title.is_empty() {
+                    "skTerm"
+                } else {
+                    win_title.as_str()
+                };
+                if session.window.title() != effective_title {
+                    session.window.set_title(effective_title);
                 }
                 #[cfg(target_os = "macos")]
                 {
                     let win_ptr = get_nswindow(&session.window);
                     unsafe {
-                        set_macos_tab_label(win_ptr, &label, &tooltip);
+                        if !label.is_empty() {
+                            set_macos_tab_label(win_ptr, &label, &tooltip);
+                        }
                         center_macos_window_title(win_ptr);
                         let target_active = if !active_win_ptr.is_null() {
                             active_win_ptr
@@ -196,8 +218,19 @@ impl App {
 
         for id in dead_sessions {
             self.record_session_window_position(id);
+            #[cfg(target_os = "macos")]
+            if let Some(session) = self.sessions.get(&id) {
+                crate::macos_titlebar::forget_window(get_nswindow(&session.window));
+            }
             self.sessions.remove(&id);
             self.session_order.retain(|&wid| wid != id);
+        }
+        if self
+            .active_session_id
+            .is_some_and(|aid| !self.sessions.contains_key(&aid))
+        {
+            self.active_session_id =
+                super::resolve_fallback_active_session(&self.session_order, &self.sessions);
         }
 
         if self.sessions.is_empty() {

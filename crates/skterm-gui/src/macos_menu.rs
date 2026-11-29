@@ -9,7 +9,7 @@ use crate::i18n::{strings, Locale};
 use objc2::runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel};
 use objc2::{class, msg_send, sel};
 use std::os::raw::c_void;
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use winit::event_loop::EventLoopProxy;
 
 const NSEVENT_MODIFIER_SHIFT: usize = 1 << 17;
@@ -17,7 +17,7 @@ const NSEVENT_MODIFIER_CONTROL: usize = 1 << 18;
 const NSEVENT_MODIFIER_OPTION: usize = 1 << 19;
 const NSEVENT_MODIFIER_COMMAND: usize = 1 << 20;
 
-static EVENT_PROXY: OnceLock<Mutex<Option<EventLoopProxy<AppEvent>>>> = OnceLock::new();
+static EVENT_PROXY: OnceLock<Mutex<Option<Arc<EventLoopProxy<AppEvent>>>>> = OnceLock::new();
 static MENU_HANDLES: OnceLock<Mutex<Option<MacMenuHandles>>> = OnceLock::new();
 static REGISTER_MENU_TARGET: Once = Once::new();
 
@@ -82,8 +82,8 @@ struct MacMenuHandles {
     help_open_config: usize,
 }
 
-/// Register the [`EventLoopProxy`] used by menu callbacks to wake the winit loop.
-pub fn set_event_proxy(proxy: EventLoopProxy<AppEvent>) {
+/// Register the shared [`EventLoopProxy`] used by menu callbacks to wake the winit loop.
+pub fn set_event_proxy(proxy: Arc<EventLoopProxy<AppEvent>>) {
     let lock = EVENT_PROXY.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(proxy);

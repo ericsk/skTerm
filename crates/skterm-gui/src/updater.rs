@@ -135,10 +135,11 @@ pub enum UpdateStatus {
 }
 
 static UPDATE_STATUS: OnceLock<Mutex<UpdateStatus>> = OnceLock::new();
-static UPDATE_EVENT_PROXY: OnceLock<Mutex<Option<EventLoopProxy<AppEvent>>>> = OnceLock::new();
+static UPDATE_EVENT_PROXY: OnceLock<Mutex<Option<std::sync::Arc<EventLoopProxy<AppEvent>>>>> =
+    OnceLock::new();
 
-/// Register the [`EventLoopProxy`] so background update threads can wake the GUI immediately.
-pub fn set_update_event_proxy(proxy: EventLoopProxy<AppEvent>) {
+/// Register the shared [`EventLoopProxy`] so background update threads can wake the GUI immediately.
+pub fn set_update_event_proxy(proxy: std::sync::Arc<EventLoopProxy<AppEvent>>) {
     let lock = UPDATE_EVENT_PROXY.get_or_init(|| Mutex::new(None));
     if let Ok(mut guard) = lock.lock() {
         *guard = Some(proxy);

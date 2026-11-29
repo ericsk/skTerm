@@ -459,7 +459,7 @@ impl App {
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.search_open = true;
                     session.update_search_matches();
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::ClearScrollback => {
@@ -471,7 +471,7 @@ impl App {
                                 .active_mut()
                                 .clear_scrollback_and_screen();
                             let _ = terminal.write_to_pty(b"\x0c");
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -488,7 +488,7 @@ impl App {
                         pty_opts,
                     );
                     session.sync_all_pane_sizes(tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::SplitVertical => {
@@ -503,7 +503,7 @@ impl App {
                         pty_opts,
                     );
                     session.sync_all_pane_sizes(tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::ToggleAiSidebar => {
@@ -525,10 +525,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabBash => {
@@ -547,10 +547,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabZsh => {
@@ -569,10 +569,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabFish => {
@@ -595,10 +595,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabCmd => {
@@ -616,10 +616,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabWinPowerShell => {
@@ -639,10 +639,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabPwsh => {
@@ -662,10 +662,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::NewTabGitBash => {
@@ -685,10 +685,10 @@ impl App {
                         .new_tab_with_options(24, 80, scrollback, pty_opts);
                     session.last_tab_label_refresh = None;
                 }
-                let new_tab_bar_h = self.get_tab_bar_height();
+                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                 if let Some(session) = self.sessions.get_mut(&window_id) {
                     session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             TopMenuAction::Exit => {
@@ -761,7 +761,9 @@ impl App {
         let target_wid = self
             .active_session_id
             .or_else(|| self.session_order.last().copied());
-        let tab_bar_h = self.get_tab_bar_height();
+        let tab_bar_h = target_wid
+            .map(|wid| self.get_tab_bar_height_for(wid))
+            .unwrap_or_else(|| self.get_tab_bar_height());
 
         match action {
             NativeMenuAction::OpenPreferences => {
@@ -821,10 +823,10 @@ impl App {
                     if all_panes_closed {
                         self.handle_close_requested(event_loop, wid);
                     } else {
-                        let new_tab_bar_h = self.get_tab_bar_height();
+                        let new_tab_bar_h = self.get_tab_bar_height_for(wid);
                         if let Some(session) = self.sessions.get_mut(&wid) {
                             session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                     }
                 }
@@ -850,7 +852,7 @@ impl App {
                         if let Some(tab) = session.workspace.active_tab_mut() {
                             if let Some(term) = tab.active_terminal_mut() {
                                 term.grid_mut().active_mut().select_all();
-                                session.window.request_redraw();
+                                session.request_redraw();
                             }
                         }
                     }
@@ -866,7 +868,7 @@ impl App {
                             session.search_matches.clear();
                             session.active_search_idx = None;
                         }
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -899,7 +901,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.prev_tab();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -908,7 +910,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.next_tab();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -917,7 +919,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.move_tab_left();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -926,7 +928,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.move_tab_right();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -937,7 +939,7 @@ impl App {
                             tab.focus_prev();
                         }
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -948,7 +950,7 @@ impl App {
                             tab.focus_next();
                         }
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -957,7 +959,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.toggle_zoom_active_pane();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -966,7 +968,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         session.workspace.equalize_active_panes();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -976,7 +978,7 @@ impl App {
                         let cur_pt = session.renderer.font_size_pt;
                         let _ = session.renderer.update_font_size(cur_pt + 1.0);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -986,7 +988,7 @@ impl App {
                         let cur_pt = session.renderer.font_size_pt;
                         let _ = session.renderer.update_font_size((cur_pt - 1.0).max(8.0));
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -996,7 +998,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&wid) {
                         let _ = session.renderer.update_font_size(def_pt);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }

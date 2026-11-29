@@ -723,6 +723,19 @@ impl Tab {
         self.root.all_leaf_ids()
     }
 
+    /// Return the effective `OSC 9;4` progress indicator for this tab (active pane
+    /// first, falling back to any other pane in the tab with active progress).
+    pub fn tab_progress(&self) -> Option<skterm_core::TerminalProgress> {
+        self.active_terminal()
+            .and_then(|t| t.state.progress)
+            .or_else(|| {
+                self.root
+                    .all_leaf_ids()
+                    .into_iter()
+                    .find_map(|pid| self.root.find_terminal(pid)?.state.progress)
+            })
+    }
+
     /// Whether any visible pane in this tab is currently inside a DEC Mode `?2026`
     /// (Synchronized Output) batch within its 1000ms safety timeout.
     pub fn is_synchronized_output_active(&self) -> bool {
@@ -734,6 +747,40 @@ impl Tab {
                         .is_some_and(|since| since.elapsed() < SYNCHRONIZED_OUTPUT_TIMEOUT)
             })
         })
+    }
+
+    /// Whether rendering this tab should be deferred for DEC Mode `?2026`
+    /// (Synchronized Output).
+    ///
+    /// Returns `true` only when at least one visible pane is in an active `?2026`
+    /// batch *and* no non-synchronized visible pane has dirty output waiting to be
+    /// presented. This preserves atomic updates for single-pane and synchronized
+    /// apps while preventing a stalled `?2026` split pane from freezing sibling
+    /// panes.
+    pub fn should_defer_for_synchronized_output(&self) -> bool {
+        self.should_defer_for_synchronized_output_at(std::time::Instant::now())
+    }
+
+    /// Clock-injected variant of [`Tab::should_defer_for_synchronized_output`] so
+    /// callers with an explicit `now` timestamp evaluate `?2026` timeouts
+    /// consistently against the same instant as [`Tab::poll_synchronized_output_timeout`].
+    pub fn should_defer_for_synchronized_output_at(&self, now: std::time::Instant) -> bool {
+        let mut any_sync = false;
+        let mut any_unsync_dirty = false;
+        for id in self.visible_leaf_ids() {
+            if let Some(t) = self.root.find_terminal(id) {
+                let sync_active = t.state.synchronized_output
+                    && t.state
+                        .synchronized_output_since
+                        .is_some_and(|since| now < since + SYNCHRONIZED_OUTPUT_TIMEOUT);
+                if sync_active {
+                    any_sync = true;
+                } else if t.grid().is_dirty() {
+                    any_unsync_dirty = true;
+                }
+            }
+        }
+        any_sync && !any_unsync_dirty
     }
 
     /// Enforce the 1000ms safety timeout for DEC Mode `?2026` (Synchronized Output)
@@ -1132,12 +1179,27 @@ impl Workspace {
     /// actually looking at. A `tail -f` or `cargo watch` in a background tab used
     /// to pin the render path continuously.
     pub fn poll_all_ptys(&mut self) -> PollOutcome {
+        self.poll_all_ptys_with(|tab| tab.root.poll_all_ptys())
+    }
+
+    pub(crate) fn poll_all_ptys_with(
+        &mut self,
+        mut poll_tab: impl FnMut(&mut Tab) -> bool,
+    ) -> PollOutcome {
         let mut outcome = PollOutcome::default();
         let active_idx = self.active_tab_idx;
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
-            let had_output = tab.root.poll_all_ptys();
+            let prev_progress = if idx != active_idx {
+                tab.tab_progress()
+            } else {
+                None
+            };
+            let had_output = poll_tab(tab);
             if tab.root.take_program_status_dirty() {
                 outcome.program_status_changed = true;
+            }
+            if idx != active_idx && tab.tab_progress() != prev_progress {
+                outcome.tab_bar_dirty = true;
             }
             if had_output {
                 outcome.any_output = true;
@@ -2092,5 +2154,170 @@ mod tests {
         let (dirty2, next2) = tab.tick_visible_animations(t0 + Duration::from_millis(40));
         assert!(dirty2);
         assert!(next2.is_some_and(|d| d > t0 + Duration::from_millis(40)));
+    }
+
+    #[test]
+    fn tab_should_defer_for_synchronized_output_does_not_starve_dirty_split_sibling() {
+        let mut ws = Workspace::new_headless(24, 80);
+        let tab = ws.active_tab_mut().unwrap();
+        let pane1 = tab.active_pane_id;
+        let pane2 = 2;
+        let mut sibling = Some(Terminal::new_headless(24, 80, 100));
+        assert!(tab
+            .root
+            .split_pane(pane1, SplitDirection::Horizontal, pane2, &mut sibling, 1));
+
+        // Clear initial dirty flags on both panes.
+        tab.root
+            .find_terminal_mut(pane1)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+
+        // Neither pane in ?2026 -> never defer.
+        assert!(!tab.is_synchronized_output_active());
+        assert!(!tab.should_defer_for_synchronized_output());
+
+        // Pane 1 enters ?2026 while Pane 2 is clean -> defer to keep Pane 1 atomic.
+        tab.root
+            .find_terminal_mut(pane1)
+            .unwrap()
+            .feed_bytes(b"\x1b[?2026hpartial");
+        assert!(tab.is_synchronized_output_active());
+        assert!(tab.should_defer_for_synchronized_output());
+
+        // Pane 2 receives visible output while Pane 1 is still in ?2026 ->
+        // do NOT starve Pane 2!
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .feed_bytes(b"p10k prompt");
+        assert!(tab.is_synchronized_output_active());
+        assert!(!tab.should_defer_for_synchronized_output());
+
+        // If Pane 1 is zoomed, Pane 2 is hidden so Pane 1's ?2026 defers again.
+        tab.zoomed_pane_id = Some(pane1);
+        assert!(tab.should_defer_for_synchronized_output());
+        tab.zoomed_pane_id = None;
+
+        // Once Pane 2's dirty state is cleared while Pane 1 is still in ?2026 -> defer again.
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+        assert!(tab.should_defer_for_synchronized_output());
+
+        // Clock-injected timeout boundary matches poll_synchronized_output_timeout (1000ms).
+        let t0 = Instant::now();
+        tab.root
+            .find_terminal_mut(pane1)
+            .unwrap()
+            .state
+            .synchronized_output_since = Some(t0);
+        assert!(tab.should_defer_for_synchronized_output_at(t0 + Duration::from_millis(999)));
+        assert!(!tab.should_defer_for_synchronized_output_at(t0 + Duration::from_secs(1)));
+
+        // When Pane 1 exits ?2026 -> stop deferring.
+        tab.root
+            .find_terminal_mut(pane1)
+            .unwrap()
+            .feed_bytes(b"\x1b[?2026l");
+        assert!(!tab.is_synchronized_output_active());
+        assert!(!tab.should_defer_for_synchronized_output());
+    }
+
+    #[test]
+    fn workspace_poll_all_ptys_marks_tab_bar_dirty_when_background_progress_changes() {
+        let mut ws = Workspace::new_headless(24, 80);
+        // Add a second headless tab and make tab 0 active so tab 1 is in the background.
+        ws.tabs.push(Tab {
+            id: 2,
+            title: "Tab 2".to_string(),
+            root: PaneNode::Leaf {
+                id: 2,
+                terminal: Terminal::new_headless(24, 80, 100),
+            },
+            active_pane_id: 2,
+            zoomed_pane_id: None,
+            next_split_id: 1,
+            has_unseen_output: true, // activity dot already lit
+        });
+        ws.active_tab_idx = 0;
+
+        // Plain output in background tab with activity dot already lit -> tab_bar_dirty stays false.
+        let outcome_plain = ws.poll_all_ptys_with(|tab| {
+            if tab.id == 2 {
+                tab.active_terminal_mut()
+                    .unwrap()
+                    .feed_bytes(b"log line\r\n");
+                true
+            } else {
+                false
+            }
+        });
+        assert!(outcome_plain.any_output);
+        assert!(!outcome_plain.active_tab_dirty);
+        assert!(!outcome_plain.tab_bar_dirty);
+        assert!(!outcome_plain.needs_redraw());
+
+        // Background tab sets OSC 9;4 progress (1;50) -> tab_bar_dirty MUST become true.
+        let outcome_prog1 = ws.poll_all_ptys_with(|tab| {
+            if tab.id == 2 {
+                tab.active_terminal_mut()
+                    .unwrap()
+                    .feed_bytes(b"\x1b]9;4;1;50\x07");
+                true
+            } else {
+                false
+            }
+        });
+        assert!(outcome_prog1.tab_bar_dirty);
+        assert!(outcome_prog1.needs_redraw());
+
+        // Repeating identical OSC 9;4 progress (1;50) -> no visual tab bar change.
+        let outcome_same = ws.poll_all_ptys_with(|tab| {
+            if tab.id == 2 {
+                tab.active_terminal_mut()
+                    .unwrap()
+                    .feed_bytes(b"\x1b]9;4;1;50\x07");
+                true
+            } else {
+                false
+            }
+        });
+        assert!(!outcome_same.tab_bar_dirty);
+
+        // Updating progress to 1;90 -> tab_bar_dirty becomes true again.
+        let outcome_prog2 = ws.poll_all_ptys_with(|tab| {
+            if tab.id == 2 {
+                tab.active_terminal_mut()
+                    .unwrap()
+                    .feed_bytes(b"\x1b]9;4;1;90\x07");
+                true
+            } else {
+                false
+            }
+        });
+        assert!(outcome_prog2.tab_bar_dirty);
+
+        // Clearing progress (0;0) -> tab_bar_dirty becomes true.
+        let outcome_clear = ws.poll_all_ptys_with(|tab| {
+            if tab.id == 2 {
+                tab.active_terminal_mut()
+                    .unwrap()
+                    .feed_bytes(b"\x1b]9;4;0;0\x07");
+                true
+            } else {
+                false
+            }
+        });
+        assert!(outcome_clear.tab_bar_dirty);
+        assert!(ws.tabs[1].tab_progress().is_none());
     }
 }

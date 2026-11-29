@@ -90,8 +90,20 @@ pub struct TerminalSession {
     /// True when `window.request_redraw()` has been queued since the last
     /// `WindowEvent::RedrawRequested` was serviced.
     pub redraw_queued: bool,
-    /// True when the window surface is occluded (e.g. on another Space or covered).
+    /// True when rendering is currently suppressed due to occlusion (either
+    /// OS-reported or a transient `RenderSurfaceOutcome::Occluded` from Metal).
     pub is_occluded: bool,
+    /// True when the OS explicitly reported `WindowEvent::Occluded(true)`.
+    /// Distinguished from transient `RenderSurfaceOutcome::Occluded` so
+    /// spurious macOS Metal occlusion on a visible/focused window recovers via
+    /// bounded retries while genuinely hidden windows never spin.
+    pub os_occluded: bool,
+    /// Scheduled deadline for the next bounded retry after a transient
+    /// `RenderSurfaceOutcome::Occluded`.
+    pub occlusion_retry_at: Option<Instant>,
+    /// Number of consecutive bounded occlusion retries attempted since the last
+    /// presented frame or un-occlusion event.
+    pub occlusion_retries: u8,
     /// Whether this window currently holds OS keyboard focus.
     pub is_window_focused: bool,
     /// The `(tab_id, pane_id)` that currently holds terminal focus in this window
@@ -106,6 +118,180 @@ pub struct TerminalSession {
     /// by an exited program is cleared on return to the shell without wiping out
     /// `OSC 1` titles set directly at an idle shell prompt.
     pub panes_with_running_prog: std::collections::HashSet<(u32, u32)>,
+}
+
+/// Maximum number of consecutive bounded retries after a transient
+/// `RenderSurfaceOutcome::Occluded` before backing off completely.
+pub(crate) const MAX_OCCLUSION_RETRIES: u8 = 20;
+
+/// Result of polling a scheduled transient-occlusion retry deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OcclusionRetryPoll {
+    /// No retry is currently scheduled.
+    Idle,
+    /// Retry deadline has elapsed: clear `is_occluded` and request a redraw now.
+    RetryNow,
+    /// Retry deadline is still in the future: arm the event loop for this instant.
+    WakeAt(Instant),
+}
+
+/// Backoff delay for retry `attempt` (0-indexed) after a transient surface
+/// occlusion: 5×16ms, 5×50ms, 10×100ms, then `None` (bounded at 20 retries).
+pub(crate) fn occlusion_retry_delay(attempt: u8) -> Option<Duration> {
+    match attempt {
+        0..5 => Some(Duration::from_millis(16)),
+        5..10 => Some(Duration::from_millis(50)),
+        10..MAX_OCCLUSION_RETRIES => Some(Duration::from_millis(100)),
+        _ => None,
+    }
+}
+
+/// State transition when `render_workspace_with_agent_panel` returns
+/// `RenderSurfaceOutcome::Occluded`.
+///
+/// Marks `is_occluded = true` and schedules a bounded retry deadline ONLY when
+/// the window is not known to be OS-occluded (or still holds keyboard focus)
+/// and retries remain. Genuinely hidden unfocused windows never retry or spin.
+pub(crate) fn schedule_surface_occlusion_retry(
+    is_occluded: &mut bool,
+    os_occluded: bool,
+    is_window_focused: bool,
+    occlusion_retries: &mut u8,
+    occlusion_retry_at: &mut Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    *is_occluded = true;
+    if !os_occluded || is_window_focused {
+        if let Some(delay) = occlusion_retry_delay(*occlusion_retries) {
+            *occlusion_retries = occlusion_retries.saturating_add(1);
+            let due = now + delay;
+            *occlusion_retry_at = Some(due);
+            return Some(due);
+        }
+    }
+    *occlusion_retry_at = None;
+    None
+}
+
+/// Poll a pending transient-occlusion retry deadline at `now`.
+pub(crate) fn poll_surface_occlusion_retry(
+    is_occluded: &mut bool,
+    occlusion_retry_at: &mut Option<Instant>,
+    now: Instant,
+) -> OcclusionRetryPoll {
+    let Some(due) = *occlusion_retry_at else {
+        return OcclusionRetryPoll::Idle;
+    };
+    if now >= due {
+        *occlusion_retry_at = None;
+        *is_occluded = false;
+        OcclusionRetryPoll::RetryNow
+    } else {
+        OcclusionRetryPoll::WakeAt(due)
+    }
+}
+
+/// Pure predicate backing [`TerminalSession::needs_immediate_redraw`].
+pub(crate) fn compute_needs_immediate_redraw(
+    is_occluded: bool,
+    redraw_queued: bool,
+    defer_sync_output: bool,
+    pacer_pending: bool,
+    has_dirty_visible_pane: bool,
+) -> bool {
+    if is_occluded {
+        return false;
+    }
+    if redraw_queued {
+        return true;
+    }
+    if defer_sync_output || pacer_pending {
+        return false;
+    }
+    has_dirty_visible_pane
+}
+
+/// Pure predicate backing [`TerminalSession::recover_exhausted_occlusion_on_input`].
+///
+/// Returns `true` when transient occlusion retries were exhausted (no retry
+/// timer pending) on a window that is either not OS-occluded or currently
+/// focused, so explicit keyboard input can initiate a fresh recovery probe.
+pub(crate) fn should_recover_exhausted_occlusion_on_input(
+    is_occluded: bool,
+    os_occluded: bool,
+    is_window_focused: bool,
+    retry_scheduled: bool,
+) -> bool {
+    is_occluded && !retry_scheduled && (!os_occluded || is_window_focused)
+}
+
+/// Pure helper backing [`TerminalSession::request_output_redraw`].
+///
+/// Suppresses output-driven redraws while the session is occluded so genuinely
+/// hidden windows never spin CPU on background PTY output and visible windows
+/// in transient occlusion backoff do not burn through `MAX_OCCLUSION_RETRIES`
+/// ahead of schedule.
+pub(crate) fn request_output_redraw_state(
+    is_occluded: bool,
+    tab: Option<&crate::layout::Tab>,
+    pacer: &mut FramePacer,
+    now: Instant,
+) -> bool {
+    if is_occluded {
+        return false;
+    }
+    if tab.is_some_and(|t| t.should_defer_for_synchronized_output_at(now)) {
+        pacer.defer();
+        return false;
+    }
+    pacer.on_output(now)
+}
+
+/// Pure helper backing [`TerminalSession::flush_paced_redraw`].
+///
+/// Suppressed while `is_occluded` is `true` so hidden or backoff-waiting
+/// windows neither emit redraws nor arm 60 Hz pacer timers. Otherwise enforces
+/// the 1000ms safety timeout for DEC Mode `?2026` across visible panes while
+/// allowing a non-synchronized dirty sibling split pane to release its paced
+/// frame without waiting for the synchronized pane's timeout.
+/// Returns `(should_request_redraw, next_wake_deadline)`.
+pub(crate) fn flush_paced_redraw_state(
+    is_occluded: bool,
+    tab: Option<&mut crate::layout::Tab>,
+    pacer: &mut FramePacer,
+    now: Instant,
+) -> (bool, Option<Instant>) {
+    if is_occluded {
+        return (false, None);
+    }
+    let mut sync_deadline: Option<Instant> = None;
+    let mut defer_for_sync = false;
+    if let Some(tab) = tab {
+        let (expired, next_sync_deadline) = tab.poll_synchronized_output_timeout(now);
+        sync_deadline = next_sync_deadline;
+        if expired {
+            pacer.defer();
+        }
+        if next_sync_deadline.is_some() && tab.should_defer_for_synchronized_output_at(now) {
+            pacer.defer();
+            defer_for_sync = true;
+        }
+    }
+    if defer_for_sync {
+        return (false, sync_deadline);
+    }
+    let (redraw_now, pacer_due) = match pacer.poll(now) {
+        PacerPoll::Idle => (false, None),
+        PacerPoll::RedrawNow => (true, None),
+        PacerPoll::WakeAt(due) => (false, Some(due)),
+    };
+    let next_due = match (pacer_due, sync_deadline) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    };
+    (redraw_now, next_due)
 }
 
 /// Refresh period of the monitor `window` currently sits on.
@@ -126,23 +312,93 @@ impl TerminalSession {
         self.window.request_redraw();
     }
 
+    /// Update OS-reported occlusion state from `WindowEvent::Occluded`.
+    pub fn set_os_occluded(&mut self, occluded: bool) {
+        self.os_occluded = occluded;
+        self.is_occluded = occluded;
+        self.occlusion_retry_at = None;
+        if !occluded {
+            self.occlusion_retries = 0;
+        }
+    }
+
+    /// Clear all occlusion and retry state (e.g. on `Focused(true)` or
+    /// `RenderSurfaceOutcome::Presented`).
+    pub fn clear_occlusion(&mut self) {
+        self.is_occluded = false;
+        self.os_occluded = false;
+        self.occlusion_retries = 0;
+        self.occlusion_retry_at = None;
+    }
+
+    /// Clear transient occlusion latch and retry count while preserving
+    /// OS-reported `os_occluded` (e.g. on `Resized` or `ScaleFactorChanged`).
+    pub fn clear_transient_occlusion(&mut self) {
+        self.is_occluded = false;
+        self.occlusion_retries = 0;
+        self.occlusion_retry_at = None;
+    }
+
+    /// If transient occlusion retries were exhausted without an OS un-occlusion
+    /// event, clear the transient latch on explicit keyboard input so a fresh
+    /// recovery probe can run.
+    pub fn recover_exhausted_occlusion_on_input(&mut self) -> bool {
+        if should_recover_exhausted_occlusion_on_input(
+            self.is_occluded,
+            self.os_occluded,
+            self.is_window_focused,
+            self.occlusion_retry_at.is_some(),
+        ) {
+            self.clear_transient_occlusion();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a `RenderSurfaceOutcome::Occluded` from the surface backend and
+    /// schedule a bounded retry if the window appears visible or focused.
+    pub fn on_surface_occluded(&mut self, now: Instant) -> Option<Instant> {
+        schedule_surface_occlusion_retry(
+            &mut self.is_occluded,
+            self.os_occluded,
+            self.is_window_focused,
+            &mut self.occlusion_retries,
+            &mut self.occlusion_retry_at,
+            now,
+        )
+    }
+
+    /// Release a scheduled transient-occlusion retry if due, or return its
+    /// deadline so the event loop can arm `ControlFlow::WaitUntil`.
+    pub fn poll_occlusion_retry(&mut self, now: Instant) -> Option<Instant> {
+        match poll_surface_occlusion_retry(&mut self.is_occluded, &mut self.occlusion_retry_at, now)
+        {
+            OcclusionRetryPoll::Idle => None,
+            OcclusionRetryPoll::RetryNow => {
+                self.request_redraw();
+                None
+            }
+            OcclusionRetryPoll::WakeAt(due) => Some(due),
+        }
+    }
+
     /// Repaint because PTY output changed something visible, at most once per
     /// refresh period. See [`FramePacer`] for why this is a leading-edge
     /// throttle and what that has to do with typing latency.
     ///
-    /// If any visible pane in the active tab is mid-batch in DEC Mode `?2026`
-    /// (Synchronized Output), defer the repaint in [`FramePacer`] until `?2026l`
-    /// arrives or the 1000ms safety timeout expires.
+    /// Suppressed while `self.is_occluded` is `true` so hidden windows never spin
+    /// on background PTY output and transient-occlusion backoff is respected.
+    /// If the active tab should defer for DEC Mode `?2026` (Synchronized Output),
+    /// defer the repaint in [`FramePacer`] until `?2026l` arrives, a non-synchronized
+    /// sibling split pane becomes dirty, or the 1000ms safety timeout expires.
     pub fn request_output_redraw(&mut self) {
-        if self
-            .workspace
-            .active_tab()
-            .is_some_and(|t| t.is_synchronized_output_active())
-        {
-            self.pacer.defer();
-            return;
-        }
-        if self.pacer.on_output(Instant::now()) {
+        if request_output_redraw_state(
+            self.is_occluded,
+            self.workspace.active_tab(),
+            &mut self.pacer,
+            Instant::now(),
+        ) {
             self.request_redraw();
         }
     }
@@ -151,47 +407,37 @@ impl TerminalSession {
     /// caller can arm the event loop's timer. Also enforces the 1000ms safety
     /// timeout for DEC Mode `?2026` (Synchronized Output) across all visible panes.
     pub fn flush_paced_redraw(&mut self) -> Option<Instant> {
-        let now = Instant::now();
-        if let Some(tab) = self.workspace.active_tab_mut() {
-            let (expired, next_sync_deadline) = tab.poll_synchronized_output_timeout(now);
-            if let Some(deadline) = next_sync_deadline {
-                self.pacer.defer();
-                return Some(deadline);
-            }
-            if expired {
-                self.pacer.defer();
-            }
+        let (redraw_now, next_due) = flush_paced_redraw_state(
+            self.is_occluded,
+            self.workspace.active_tab_mut(),
+            &mut self.pacer,
+            Instant::now(),
+        );
+        if redraw_now {
+            self.request_redraw();
         }
-        match self.pacer.poll(now) {
-            PacerPoll::Idle => None,
-            PacerPoll::RedrawNow => {
-                self.request_redraw();
-                None
-            }
-            PacerPoll::WakeAt(due) => Some(due),
-        }
+        next_due
     }
 
     /// Whether this session has an unserviced redraw or dirty visible terminal grid
     /// that is ready to be presented right now (not occluded, not held in `?2026`
     /// synchronized output, and not waiting on a future `FramePacer` deadline).
     pub fn needs_immediate_redraw(&self) -> bool {
-        if self.is_occluded {
-            return false;
-        }
-        if self.redraw_queued {
-            return true;
-        }
-        let sync_active = self
+        let defer_sync = self
             .workspace
             .active_tab()
-            .is_some_and(|t| t.is_synchronized_output_active());
-        if sync_active || self.pacer.is_pending() {
-            return false;
-        }
-        self.workspace
+            .is_some_and(|t| t.should_defer_for_synchronized_output());
+        let has_dirty_visible_pane = self
+            .workspace
             .active_tab()
-            .is_some_and(|t| t.has_dirty_visible_pane())
+            .is_some_and(|t| t.has_dirty_visible_pane());
+        compute_needs_immediate_redraw(
+            self.is_occluded,
+            self.redraw_queued,
+            defer_sync,
+            self.pacer.is_pending(),
+            has_dirty_visible_pane,
+        )
     }
 
     /// Synchronize DEC Mode `?1004` (`focus_events`) across window focus, tab switches,
@@ -417,7 +663,7 @@ impl TerminalSession {
             }
         }
 
-        if any_tab_changed {
+        if any_tab_changed && !self.is_occluded {
             self.request_redraw();
         }
 
@@ -781,6 +1027,7 @@ impl TerminalSession {
                 };
 
                 if let Some(text) = final_text {
+                    let mut pasted = false;
                     if let Some(active_tab) = self.workspace.active_tab_mut() {
                         if let Some(terminal) = active_tab.active_terminal_mut() {
                             terminal.grid_mut().active_mut().scroll_offset = 0;
@@ -791,8 +1038,11 @@ impl TerminalSession {
                                 text
                             };
                             let _ = terminal.write_to_pty(payload.as_bytes());
-                            self.window.request_redraw();
+                            pasted = true;
                         }
+                    }
+                    if pasted {
+                        self.request_redraw();
                     }
                 }
             }
@@ -1099,5 +1349,271 @@ mod tests {
             compute_pane_pixel_coords(999.0, 999.0, rect, 10.0, 8.0, 9.0, 18.0, 80, 24),
             (719, 431)
         );
+    }
+
+    #[test]
+    fn spurious_surface_occlusion_retries_with_bounded_backoff_and_recovers() {
+        let t0 = Instant::now();
+        let mut is_occluded = false;
+        let mut retries = 0u8;
+        let mut retry_at = None;
+
+        // Visible window (!os_occluded): first 5 retries at 16ms, next 5 at 50ms,
+        // final 10 at 100ms, then bounded stop (no infinite spin).
+        let mut now = t0;
+        for i in 0..MAX_OCCLUSION_RETRIES {
+            let expected_ms = match i {
+                0..5 => 16,
+                5..10 => 50,
+                _ => 100,
+            };
+            let due = schedule_surface_occlusion_retry(
+                &mut is_occluded,
+                false,
+                false,
+                &mut retries,
+                &mut retry_at,
+                now,
+            );
+            assert!(is_occluded);
+            assert_eq!(retries, i + 1);
+            let expected_due = now + Duration::from_millis(expected_ms);
+            assert_eq!(due, Some(expected_due));
+            assert_eq!(retry_at, Some(expected_due));
+
+            // Before deadline -> still occluded, returns WakeAt(due).
+            assert_eq!(
+                poll_surface_occlusion_retry(
+                    &mut is_occluded,
+                    &mut retry_at,
+                    now + Duration::from_millis(expected_ms - 1),
+                ),
+                OcclusionRetryPoll::WakeAt(expected_due)
+            );
+            assert!(is_occluded);
+
+            // At deadline -> un-occludes and requests retry.
+            assert_eq!(
+                poll_surface_occlusion_retry(&mut is_occluded, &mut retry_at, expected_due),
+                OcclusionRetryPoll::RetryNow
+            );
+            assert!(!is_occluded);
+            assert_eq!(retry_at, None);
+            now = expected_due;
+        }
+
+        // 21st consecutive occlusion stops scheduling retries so a truly hidden
+        // window whose OS occlusion event was missed cannot spin forever.
+        let exhausted = schedule_surface_occlusion_retry(
+            &mut is_occluded,
+            false,
+            false,
+            &mut retries,
+            &mut retry_at,
+            now,
+        );
+        assert!(is_occluded);
+        assert_eq!(exhausted, None);
+        assert_eq!(retry_at, None);
+        assert_eq!(retries, MAX_OCCLUSION_RETRIES);
+        assert_eq!(
+            poll_surface_occlusion_retry(&mut is_occluded, &mut retry_at, now),
+            OcclusionRetryPoll::Idle
+        );
+    }
+
+    #[test]
+    fn true_os_occlusion_on_unfocused_window_never_spins() {
+        let t0 = Instant::now();
+        let mut is_occluded = true;
+        let mut retries = 0u8;
+        let mut retry_at = None;
+
+        // os_occluded = true, is_window_focused = false -> zero retries.
+        let due = schedule_surface_occlusion_retry(
+            &mut is_occluded,
+            true,
+            false,
+            &mut retries,
+            &mut retry_at,
+            t0,
+        );
+        assert!(is_occluded);
+        assert_eq!(due, None);
+        assert_eq!(retry_at, None);
+        assert_eq!(retries, 0);
+
+        // If the window still holds keyboard focus (os_occluded stale/spurious),
+        // bounded recovery DOES schedule a retry.
+        let due_focused = schedule_surface_occlusion_retry(
+            &mut is_occluded,
+            true,
+            true,
+            &mut retries,
+            &mut retry_at,
+            t0,
+        );
+        assert_eq!(due_focused, Some(t0 + Duration::from_millis(16)));
+        assert_eq!(retries, 1);
+    }
+
+    #[test]
+    fn compute_needs_immediate_redraw_honors_occlusion_queue_and_sync_gates() {
+        // Occluded window never wakes immediately even when redraw is queued or grid is dirty.
+        assert!(!compute_needs_immediate_redraw(
+            true, true, false, false, true
+        ));
+
+        // Queued redraw wakes immediately even if grid is clean or pacer/sync would otherwise defer.
+        assert!(compute_needs_immediate_redraw(
+            false, true, true, true, false
+        ));
+
+        // Dirty visible pane wakes immediately when not occluded, not deferred by ?2026, not paced.
+        assert!(compute_needs_immediate_redraw(
+            false, false, false, false, true
+        ));
+
+        // Suppressed when deferred by ?2026 or waiting on a FramePacer deadline.
+        assert!(!compute_needs_immediate_redraw(
+            false, false, true, false, true
+        ));
+        assert!(!compute_needs_immediate_redraw(
+            false, false, false, true, true
+        ));
+
+        // Clean idle window does not wake.
+        assert!(!compute_needs_immediate_redraw(
+            false, false, false, false, false
+        ));
+    }
+
+    #[test]
+    fn flush_paced_redraw_releases_dirty_sibling_while_preserving_sync_timeout() {
+        let mut ws = Workspace::new_headless(24, 80);
+        let tab = ws.active_tab_mut().unwrap();
+        let pane1 = tab.active_pane_id;
+        let pane2 = 2;
+        let mut sibling = Some(skterm_core::Terminal::new_headless(24, 80, 100));
+        assert!(tab
+            .root
+            .split_pane(pane1, SplitDirection::Horizontal, pane2, &mut sibling, 1));
+        tab.root
+            .find_terminal_mut(pane1)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+
+        let t0 = Instant::now();
+        let hz60 = Duration::from_nanos(16_666_666);
+        let mut pacer = FramePacer::new(hz60, t0);
+
+        // Pane 1 starts a ?2026 batch at t0; Pane 2 produces burst output at t0 + 2ms (paced).
+        {
+            let p1 = tab.root.find_terminal_mut(pane1).unwrap();
+            p1.feed_bytes(b"\x1b[?2026hagent thinking");
+            p1.state.synchronized_output_since = Some(t0);
+        }
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .feed_bytes(b"p10k option");
+        assert!(!pacer.on_output(t0 + Duration::from_millis(2)));
+
+        // At +5ms: pacer deadline (~16.67ms) wins over 1000ms sync timeout.
+        let (redraw_early, due_early) =
+            flush_paced_redraw_state(false, Some(tab), &mut pacer, t0 + Duration::from_millis(5));
+        assert!(!redraw_early);
+        assert_eq!(due_early, Some(t0 + hz60));
+
+        // At +17ms: sibling's paced frame is released immediately, while still
+        // returning Pane 1's 1000ms sync timeout deadline so it cannot leak.
+        let (redraw_due, due_sync) =
+            flush_paced_redraw_state(false, Some(tab), &mut pacer, t0 + Duration::from_millis(17));
+        assert!(redraw_due);
+        assert_eq!(due_sync, Some(t0 + Duration::from_secs(1)));
+
+        // After presenting Pane 2 (clearing its dirty flag), Pane 1's ?2026 defers until timeout.
+        tab.root
+            .find_terminal_mut(pane2)
+            .unwrap()
+            .grid_mut()
+            .clear_dirty();
+        pacer.on_frame_start(t0 + Duration::from_millis(17));
+        let (redraw_held, due_held) =
+            flush_paced_redraw_state(false, Some(tab), &mut pacer, t0 + Duration::from_millis(50));
+        assert!(!redraw_held);
+        assert_eq!(due_held, Some(t0 + Duration::from_secs(1)));
+
+        // At +1000ms: ?2026 timeout expires and releases the final frame.
+        let (redraw_expired, due_after) =
+            flush_paced_redraw_state(false, Some(tab), &mut pacer, t0 + Duration::from_secs(1));
+        assert!(redraw_expired);
+        assert_eq!(due_after, None);
+    }
+
+    #[test]
+    fn occluded_session_suppresses_output_redraws_and_pacer_timers() {
+        let mut ws = Workspace::new_headless(24, 80);
+        let tab = ws.active_tab_mut().unwrap();
+        let t0 = Instant::now();
+        let hz60 = Duration::from_nanos(16_666_666);
+        let mut pacer = FramePacer::new(hz60, t0);
+
+        // Even well past the refresh interval, occluded output must NOT trigger
+        // a redraw or mutate pacer pending state (prevents hidden-window CPU spin
+        // and prevents burning transient-occlusion backoff retries early).
+        assert!(!request_output_redraw_state(
+            true,
+            Some(tab),
+            &mut pacer,
+            t0 + Duration::from_secs(1),
+        ));
+        assert!(!pacer.is_pending());
+
+        // Even if pacer had a deferred frame or a pane is in ?2026, flush_paced_redraw
+        // while occluded neither emits a redraw nor arms any timer.
+        pacer.defer();
+        {
+            let term = tab.active_terminal_mut().unwrap();
+            term.feed_bytes(b"\x1b[?2026hhidden");
+            term.state.synchronized_output_since = Some(t0);
+        }
+        assert_eq!(
+            flush_paced_redraw_state(true, Some(tab), &mut pacer, t0 + Duration::from_millis(5)),
+            (false, None)
+        );
+        assert_eq!(
+            flush_paced_redraw_state(true, Some(tab), &mut pacer, t0 + Duration::from_secs(2)),
+            (false, None)
+        );
+    }
+
+    #[test]
+    fn exhausted_occlusion_recovers_on_keyboard_input_without_disturbing_backoff() {
+        // Not occluded -> nothing to recover.
+        assert!(!should_recover_exhausted_occlusion_on_input(
+            false, false, true, false
+        ));
+        // Active retry timer scheduled -> do NOT disturb backoff schedule.
+        assert!(!should_recover_exhausted_occlusion_on_input(
+            true, false, true, true
+        ));
+        // Truly OS-occluded unfocused window -> do NOT recover.
+        assert!(!should_recover_exhausted_occlusion_on_input(
+            true, true, false, false
+        ));
+        // Exhausted retries on visible (!os_occluded) or focused window -> recover.
+        assert!(should_recover_exhausted_occlusion_on_input(
+            true, false, false, false
+        ));
+        assert!(should_recover_exhausted_occlusion_on_input(
+            true, true, true, false
+        ));
     }
 }

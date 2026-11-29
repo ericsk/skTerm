@@ -61,6 +61,7 @@ pub enum DcsMode {
     Sixel,
     XtGetTcap,
     DecRqss,
+    SyncUpdate(bool),
 }
 
 /// Program lifecycle state reported via `OSC 7501` (`ESC ] 7501 ; ... ST/BEL`).
@@ -399,6 +400,7 @@ impl TerminalState {
         active.last_grapheme_pos = None;
         active.scroll_region = (0, active.rows.saturating_sub(1));
         active.saved_cursor = None;
+        active.mark_dirty();
     }
 
     /// Returns true if DEC Private Mode `?2026` (Synchronized Output) is currently active
@@ -477,7 +479,7 @@ impl TerminalState {
             1016 => Some(self.mouse_format == MouseFormat::SgrPixels),
             1048 => Some(self.grid.active().saved_cursor.is_some()),
             2004 => Some(self.bracketed_paste),
-            2026 => Some(self.synchronized_output),
+            2026 => Some(self.is_synchronized_output_active()),
             2027 => Some(self.grapheme_clustering),
             2031 => Some(self.color_scheme_updates),
             2048 => Some(self.in_band_resize),
@@ -493,8 +495,12 @@ impl TerminalState {
             (6, true) => {
                 self.origin_mode = true;
                 let active = self.grid.active_mut();
+                let old = (active.cursor.row, active.cursor.col);
                 active.cursor.row = active.scroll_region.0;
                 active.cursor.col = 0;
+                if (active.cursor.row, active.cursor.col) != old {
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -502,8 +508,12 @@ impl TerminalState {
             (6, false) => {
                 self.origin_mode = false;
                 let active = self.grid.active_mut();
+                let old = (active.cursor.row, active.cursor.col);
                 active.cursor.row = 0;
                 active.cursor.col = 0;
+                if (active.cursor.row, active.cursor.col) != old {
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -519,10 +529,23 @@ impl TerminalState {
                     self.mouse_protocol = MouseProtocol::None;
                 }
             }
-            (12, v) => self.grid.active_mut().cursor.blink = v,
-            (25, v) => self.grid.active_mut().cursor.visible = v,
+            (12, v) => {
+                let active = self.grid.active_mut();
+                if active.cursor.blink != v {
+                    active.cursor.blink = v;
+                    active.mark_dirty();
+                }
+            }
+            (25, v) => {
+                let active = self.grid.active_mut();
+                if active.cursor.visible != v {
+                    active.cursor.visible = v;
+                    active.mark_dirty();
+                }
+            }
             (47 | 1047 | 1049, true) => {
                 let was_alt = self.grid.is_alternate;
+                let was_sync = self.synchronized_output;
                 if mode == 1049 {
                     self.save_cursor();
                 }
@@ -532,16 +555,24 @@ impl TerminalState {
                     self.modify_other_keys = 0;
                     self.alt_kitty_keyboard_stack.clear();
                 }
+                self.synchronized_output = false;
+                self.synchronized_output_since = None;
                 self.grid.set_alternate(true);
                 if mode == 1049 {
                     self.grid.alternate.clear_alternate();
                 }
+                if was_sync {
+                    self.grid.mark_dirty();
+                }
             }
             (47 | 1047 | 1049, false) => {
                 let was_alt = self.grid.is_alternate;
+                let was_sync = self.synchronized_output;
                 if mode == 1047 {
                     self.grid.alternate.clear_alternate();
                 }
+                self.synchronized_output = false;
+                self.synchronized_output_since = None;
                 self.grid.set_alternate(false);
                 if mode == 1049 {
                     self.restore_cursor();
@@ -552,6 +583,9 @@ impl TerminalState {
                     self.modify_other_keys = self.primary_modify_other_keys;
                     self.pointer_shape = PointerShape::Default;
                     self.pointer_shape_stack.clear();
+                }
+                if was_sync {
+                    self.grid.mark_dirty();
                 }
             }
             (1000, true) => self.mouse_protocol = MouseProtocol::Normal,
@@ -590,12 +624,19 @@ impl TerminalState {
             (1048, false) => self.restore_cursor(),
             (2004, v) => self.bracketed_paste = v,
             (2026, true) => {
+                if !self.is_synchronized_output_active() {
+                    self.synchronized_output_since = Some(std::time::Instant::now());
+                }
                 self.synchronized_output = true;
-                self.synchronized_output_since = Some(std::time::Instant::now());
             }
             (2026, false) => {
-                self.synchronized_output = false;
-                self.synchronized_output_since = None;
+                if self.synchronized_output {
+                    self.synchronized_output = false;
+                    self.synchronized_output_since = None;
+                    self.grid.mark_dirty();
+                } else {
+                    self.synchronized_output_since = None;
+                }
             }
             (2027, v) => self.grapheme_clustering = v,
             (2031, v) => self.color_scheme_updates = v,
@@ -736,11 +777,28 @@ impl TerminalState {
     fn restore_cursor(&mut self) {
         let active = self.grid.active_mut();
         if let Some(saved) = active.saved_cursor.clone() {
+            let old = (
+                active.cursor.row,
+                active.cursor.col,
+                active.cursor.shape,
+                active.cursor.visible,
+                active.cursor.blink,
+            );
             active.cursor.row = saved.row.min(active.rows.saturating_sub(1));
             active.cursor.col = saved.col.min(active.cols.saturating_sub(1));
             active.cursor.shape = saved.shape;
             active.cursor.visible = saved.visible;
             active.cursor.blink = saved.blink;
+            if (
+                active.cursor.row,
+                active.cursor.col,
+                active.cursor.shape,
+                active.cursor.visible,
+                active.cursor.blink,
+            ) != old
+            {
+                active.mark_dirty();
+            }
             active.cursor.pending_wrap = saved.pending_wrap;
             active.last_placeholder_pos = None;
             active.last_grapheme_pos = None;
@@ -970,7 +1028,10 @@ impl Perform for TerminalState {
             b'\n' | 0x0B | 0x0C => self.grid.active_mut().linefeed_with_bg(self.bg),
             b'\r' => {
                 let active = self.grid.active_mut();
-                active.cursor.col = 0;
+                if active.cursor.col != 0 {
+                    active.cursor.col = 0;
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -986,10 +1047,13 @@ impl Perform for TerminalState {
         }
     }
 
-    fn hook(&mut self, _params: &Params, intermediates: &[u8], _ignore: bool, action: char) {
+    fn hook(&mut self, params: &Params, intermediates: &[u8], ignore: bool, action: char) {
         self.in_sixel = false;
         self.dcs_mode = DcsMode::None;
         self.dcs_buffer.clear();
+        if ignore {
+            return;
+        }
         if action == 'q' {
             if intermediates.is_empty() {
                 // Sixel Graphics DCS entry
@@ -1001,6 +1065,15 @@ impl Perform for TerminalState {
             } else if intermediates == b"$" {
                 self.dcs_mode = DcsMode::DecRqss;
             }
+        } else if action == 's' && intermediates == b"=" && params.len() == 1 {
+            // Legacy iTerm2/Contour Synchronized Update: DCS = 1 s ST (BSU) / DCS = 2 s ST (ESU)
+            if let Some(&[param]) = params.iter().next() {
+                match param {
+                    1 => self.dcs_mode = DcsMode::SyncUpdate(true),
+                    2 => self.dcs_mode = DcsMode::SyncUpdate(false),
+                    _ => {}
+                }
+            }
         }
     }
 
@@ -1011,6 +1084,10 @@ impl Perform for TerminalState {
                 if self.dcs_buffer.len() < 4096 {
                     self.dcs_buffer.push(byte);
                 }
+            }
+            DcsMode::SyncUpdate(_) => {
+                // DCS = 1 s / DCS = 2 s carries no payload; ignore malformed payload-bearing DCS.
+                self.dcs_mode = DcsMode::None;
             }
             DcsMode::None => {}
         }
@@ -1123,6 +1200,9 @@ impl Perform for TerminalState {
                 }
                 self.dcs_buffer.clear();
             }
+            DcsMode::SyncUpdate(enable) => {
+                self.set_dec_private_mode(2026, enable);
+            }
             DcsMode::None => {}
         }
     }
@@ -1194,7 +1274,9 @@ impl Perform for TerminalState {
                         let resp = format!("\x1b]4;{idx};{rgb_str}{terminator}");
                         self.pending_responses.extend_from_slice(resp.as_bytes());
                     } else if let Some(rgb) = parse_osc_color_spec(spec) {
-                        self.dynamic_palette.insert(idx, rgb);
+                        if self.dynamic_palette.insert(idx, rgb) != Some(rgb) {
+                            self.grid.mark_dirty();
+                        }
                     }
                 }
             }
@@ -1283,22 +1365,51 @@ impl Perform for TerminalState {
             b"104" => {
                 // Reset dynamic palette colors (specific indices or all if none specified)
                 if params.len() <= 1 || (params.len() == 2 && params[1].is_empty()) {
-                    self.dynamic_palette.clear();
+                    if !self.dynamic_palette.is_empty() {
+                        self.dynamic_palette.clear();
+                        self.grid.mark_dirty();
+                    }
                 } else {
+                    let mut changed = false;
                     for &p in &params[1..] {
                         if let Ok(s) = std::str::from_utf8(p) {
                             if let Ok(idx) = s.trim().parse::<u8>() {
-                                self.dynamic_palette.remove(&idx);
+                                if self.dynamic_palette.remove(&idx).is_some() {
+                                    changed = true;
+                                }
                             }
                         }
                     }
+                    if changed {
+                        self.grid.mark_dirty();
+                    }
                 }
             }
-            b"110" => self.dynamic_fg = None,
-            b"111" => self.dynamic_bg = None,
-            b"112" => self.dynamic_cursor = None,
-            b"117" => self.dynamic_selection_bg = None,
-            b"119" => self.dynamic_selection_fg = None,
+            b"110" => {
+                if self.dynamic_fg.take().is_some() {
+                    self.grid.mark_dirty();
+                }
+            }
+            b"111" => {
+                if self.dynamic_bg.take().is_some() {
+                    self.grid.mark_dirty();
+                }
+            }
+            b"112" => {
+                if self.dynamic_cursor.take().is_some() {
+                    self.grid.mark_dirty();
+                }
+            }
+            b"117" => {
+                if self.dynamic_selection_bg.take().is_some() {
+                    self.grid.mark_dirty();
+                }
+            }
+            b"119" => {
+                if self.dynamic_selection_fg.take().is_some() {
+                    self.grid.mark_dirty();
+                }
+            }
             b"52" => {
                 self.handle_osc_52(&params[1..], bell_terminated);
             }
@@ -1388,6 +1499,13 @@ impl Perform for TerminalState {
                     self.primary_modify_other_keys = self.modify_other_keys;
                 }
             }
+            'm' if intermediates == b"?" => {
+                // XTQMODKEYS: Query xterm modifyOtherKeys resource (CSI ? 4 m -> CSI > 4 ; Pv m)
+                if first_param == 4 {
+                    let resp = format!("\x1b[>4;{}m", self.modify_other_keys);
+                    self.pending_responses.extend_from_slice(resp.as_bytes());
+                }
+            }
             'H' | 'f' if intermediates.is_empty() => {
                 let mut row = 1;
                 let mut col = 1;
@@ -1435,7 +1553,10 @@ impl Perform for TerminalState {
             'E' if intermediates.is_empty() => {
                 let active = self.grid.active_mut();
                 active.move_down((first_param as usize).max(1));
-                active.cursor.col = 0;
+                if active.cursor.col != 0 {
+                    active.cursor.col = 0;
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -1443,7 +1564,10 @@ impl Perform for TerminalState {
             'F' if intermediates.is_empty() => {
                 let active = self.grid.active_mut();
                 active.move_up((first_param as usize).max(1));
-                active.cursor.col = 0;
+                if active.cursor.col != 0 {
+                    active.cursor.col = 0;
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -1451,7 +1575,11 @@ impl Perform for TerminalState {
             'G' | '`' if intermediates.is_empty() => {
                 let col = (first_param as usize).max(1) - 1;
                 let active = self.grid.active_mut();
-                active.cursor.col = col.min(active.cols.saturating_sub(1));
+                let new_col = col.min(active.cols.saturating_sub(1));
+                if active.cursor.col != new_col {
+                    active.cursor.col = new_col;
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -1460,11 +1588,15 @@ impl Perform for TerminalState {
                 let rel_row = (first_param as usize).max(1) - 1;
                 let origin_mode = self.origin_mode;
                 let active = self.grid.active_mut();
-                active.cursor.row = if origin_mode {
+                let new_row = if origin_mode {
                     (active.scroll_region.0 + rel_row).min(active.scroll_region.1)
                 } else {
                     rel_row.min(active.rows.saturating_sub(1))
                 };
+                if active.cursor.row != new_row {
+                    active.cursor.row = new_row;
+                    active.mark_dirty();
+                }
                 active.cursor.pending_wrap = false;
                 active.last_placeholder_pos = None;
                 active.last_grapheme_pos = None;
@@ -1525,6 +1657,33 @@ impl Perform for TerminalState {
                 .grid
                 .active_mut()
                 .scroll_up_with_bg((first_param as usize).max(1), self.bg),
+            'S' if is_private && intermediates.len() == 1 => {
+                // XTSMGRAPHICS: CSI ? Pi ; Pa ; Pv S -> CSI ? Pi ; Ps ; Pv S
+                let mut iter = params.iter();
+                let pi = iter.next().and_then(|p| p.first()).copied().unwrap_or(0);
+                let pa = iter.next().and_then(|p| p.first()).copied().unwrap_or(0);
+                let resp = match pi {
+                    1 => match pa {
+                        // Color registers: read / reset / set / read max -> 256
+                        1..=4 => String::from("\x1b[?1;0;256S"),
+                        _ => String::from("\x1b[?1;2;0S"),
+                    },
+                    2 => match pa {
+                        // Sixel graphics geometry in pixels: read / reset / read max
+                        1 | 2 | 4 => {
+                            let rows = self.grid.active().rows;
+                            let cols = self.grid.active().cols;
+                            let cw = (self.grid.cell_width_px.round() as usize).max(1);
+                            let ch = (self.grid.cell_height_px.round() as usize).max(1);
+                            format!("\x1b[?2;0;{};{}S", cols * cw, rows * ch)
+                        }
+                        3 => String::from("\x1b[?2;3;0S"),
+                        _ => String::from("\x1b[?2;2;0S"),
+                    },
+                    _ => format!("\x1b[?{pi};1;0S"),
+                };
+                self.pending_responses.extend_from_slice(resp.as_bytes());
+            }
             'T' if intermediates.is_empty() => self
                 .grid
                 .active_mut()
@@ -1532,17 +1691,20 @@ impl Perform for TerminalState {
             's' if intermediates.is_empty() => self.save_cursor(),
             's' if is_private && intermediates.len() == 1 => {
                 // XTSAVE: CSI ? Ps ; ... s — save current DEC private mode values.
+                // Mode 2026 (Synchronized Output) is transient per-frame state and excluded.
                 const ALL_SAVEABLE_DEC_MODES: &[u16] = &[
                     1, 6, 7, 9, 12, 25, 47, 1000, 1002, 1003, 1004, 1006, 1007, 1016, 1047, 1049,
-                    2004, 2026, 2027, 2031, 2048,
+                    2004, 2027, 2031, 2048,
                 ];
                 let mut had_explicit = false;
                 for param in params.iter() {
                     for &mode in param {
                         if mode != 0 {
                             had_explicit = true;
-                            if let Some(val) = self.get_dec_private_mode(mode) {
-                                self.saved_dec_modes.insert(mode, val);
+                            if mode != 2026 {
+                                if let Some(val) = self.get_dec_private_mode(mode) {
+                                    self.saved_dec_modes.insert(mode, val);
+                                }
                             }
                         }
                     }
@@ -1597,6 +1759,7 @@ impl Perform for TerminalState {
             }
             'r' if is_private && intermediates.len() == 1 => {
                 // XTRESTORE: CSI ? Ps ; ... r — restore saved DEC private mode values.
+                // Mode 2026 (Synchronized Output) is transient and never restored via XTRESTORE.
                 let mut requested: Vec<u16> = Vec::new();
                 for param in params.iter() {
                     for &mode in param {
@@ -1610,12 +1773,15 @@ impl Perform for TerminalState {
                         self.saved_dec_modes.iter().map(|(&k, &v)| (k, v)).collect();
                     entries.sort_unstable_by_key(|&(mode, _)| mode);
                     for (mode, val) in entries {
-                        if self.get_dec_private_mode(mode) != Some(val) {
+                        if mode != 2026 && self.get_dec_private_mode(mode) != Some(val) {
                             self.set_dec_private_mode(mode, val);
                         }
                     }
                 } else {
                     for mode in requested {
+                        if mode == 2026 {
+                            continue;
+                        }
                         if let Some(&val) = self.saved_dec_modes.get(&mode) {
                             if self.get_dec_private_mode(mode) != Some(val) {
                                 self.set_dec_private_mode(mode, val);
@@ -1645,9 +1811,13 @@ impl Perform for TerminalState {
                 if top < bottom && bottom <= self.grid.active().rows {
                     let origin_mode = self.origin_mode;
                     let active = self.grid.active_mut();
+                    let old = (active.cursor.row, active.cursor.col);
                     active.scroll_region = (top - 1, bottom - 1);
                     active.cursor.row = if origin_mode { top - 1 } else { 0 };
                     active.cursor.col = 0;
+                    if (active.cursor.row, active.cursor.col) != old {
+                        active.mark_dirty();
+                    }
                     active.cursor.pending_wrap = false;
                     active.last_placeholder_pos = None;
                     active.last_grapheme_pos = None;
@@ -1664,6 +1834,13 @@ impl Perform for TerminalState {
                 // DA2: Secondary Device Attributes (xterm version 350)
                 if first_param == 0 {
                     self.pending_responses.extend_from_slice(b"\x1b[>41;350;0c");
+                }
+            }
+            'c' if intermediates == b"=" => {
+                // DA3: Tertiary Device Attributes (unit ID 00000000, matching Ghostty/xterm)
+                if first_param == 0 {
+                    self.pending_responses
+                        .extend_from_slice(b"\x1bP!|00000000\x1b\\");
                 }
             }
             'n' if intermediates.is_empty() => match first_param {
@@ -1686,6 +1863,10 @@ impl Perform for TerminalState {
                 _ => {}
             },
             'n' if is_private && intermediates.len() == 1 => match first_param {
+                5 => {
+                    // DEC Private DSR: Operating Status Report -> Ready, No Malfunctions
+                    self.pending_responses.extend_from_slice(b"\x1b[?0n");
+                }
                 6 => {
                     // DECXCPR: Extended Cursor Position Report (1-indexed)
                     let active = self.grid.active();
@@ -1761,33 +1942,37 @@ impl Perform for TerminalState {
                 self.soft_reset();
             }
             'q' if intermediates == b" " => {
-                let cur = &mut self.grid.active_mut().cursor;
+                let active = self.grid.active_mut();
+                let old = (active.cursor.shape, active.cursor.blink);
                 match first_param {
                     0 | 1 => {
-                        cur.shape = CursorShape::Block;
-                        cur.blink = true;
+                        active.cursor.shape = CursorShape::Block;
+                        active.cursor.blink = true;
                     }
                     2 => {
-                        cur.shape = CursorShape::Block;
-                        cur.blink = false;
+                        active.cursor.shape = CursorShape::Block;
+                        active.cursor.blink = false;
                     }
                     3 => {
-                        cur.shape = CursorShape::Underline;
-                        cur.blink = true;
+                        active.cursor.shape = CursorShape::Underline;
+                        active.cursor.blink = true;
                     }
                     4 => {
-                        cur.shape = CursorShape::Underline;
-                        cur.blink = false;
+                        active.cursor.shape = CursorShape::Underline;
+                        active.cursor.blink = false;
                     }
                     5 => {
-                        cur.shape = CursorShape::Beam;
-                        cur.blink = true;
+                        active.cursor.shape = CursorShape::Beam;
+                        active.cursor.blink = true;
                     }
                     6 => {
-                        cur.shape = CursorShape::Beam;
-                        cur.blink = false;
+                        active.cursor.shape = CursorShape::Beam;
+                        active.cursor.blink = false;
                     }
                     _ => {}
+                }
+                if (active.cursor.shape, active.cursor.blink) != old {
+                    active.mark_dirty();
                 }
             }
             'q' if intermediates == b">" => {
@@ -2111,8 +2296,10 @@ impl TerminalState {
             }
             Osc1337Action::ClearScrollback => {
                 let active = self.grid.active_mut();
+                let had_scrollback = !active.scrollback.is_empty() || active.scroll_offset != 0;
                 active.scrollback.clear();
                 active.scroll_offset = 0;
+                let marks_before = active.prompt_marks.len();
                 active.prompt_marks.retain(|m| m.row >= 0);
                 let before = active.images.len();
                 active
@@ -2121,12 +2308,17 @@ impl TerminalState {
                 if active.images.len() != before {
                     active.images_dirty = true;
                 }
+                if had_scrollback || active.prompt_marks.len() != marks_before {
+                    active.mark_dirty();
+                }
             }
             Osc1337Action::SetMark => {
                 let active = self.grid.active_mut();
                 active.record_prompt_mark();
                 active.semantic_zone = SemanticZone::Prompt;
-                self.progress = None;
+                if self.progress.take().is_some() {
+                    self.grid.mark_dirty();
+                }
                 self.progress_updated_at = None;
             }
             Osc1337Action::CopyText(text) => {
@@ -2177,6 +2369,7 @@ impl TerminalState {
                 .and_then(|s| s.parse::<u16>().ok())
                 .map(|v| v.min(100) as u8);
 
+            let prev_progress = self.progress;
             match state_code {
                 0 => {
                     self.progress = None;
@@ -2211,6 +2404,9 @@ impl TerminalState {
                     self.progress_updated_at = Some(std::time::Instant::now());
                 }
                 _ => {}
+            }
+            if self.progress != prev_progress {
+                self.grid.mark_dirty();
             }
             return;
         }
@@ -2273,13 +2469,16 @@ impl TerminalState {
             } else if let Ok(spec) = std::str::from_utf8(arg) {
                 if !spec.is_empty() {
                     if let Some(rgb) = parse_osc_color_spec(spec) {
-                        match code {
-                            10 => self.dynamic_fg = Some(rgb),
-                            11 => self.dynamic_bg = Some(rgb),
-                            12 => self.dynamic_cursor = Some(rgb),
-                            17 => self.dynamic_selection_bg = Some(rgb),
-                            19 => self.dynamic_selection_fg = Some(rgb),
-                            _ => {}
+                        let changed = match code {
+                            10 => self.dynamic_fg.replace(rgb) != Some(rgb),
+                            11 => self.dynamic_bg.replace(rgb) != Some(rgb),
+                            12 => self.dynamic_cursor.replace(rgb) != Some(rgb),
+                            17 => self.dynamic_selection_bg.replace(rgb) != Some(rgb),
+                            19 => self.dynamic_selection_fg.replace(rgb) != Some(rgb),
+                            _ => false,
+                        };
+                        if changed {
+                            self.grid.mark_dirty();
                         }
                     }
                 }
@@ -2362,26 +2561,28 @@ impl TerminalState {
                 };
                 resp_parts.push(format!("{key}=rgb:{r:02x}/{g:02x}/{b:02x}"));
             } else if val.is_empty() {
-                match slot {
-                    ColorSlot::Fg => self.dynamic_fg = None,
-                    ColorSlot::Bg => self.dynamic_bg = None,
-                    ColorSlot::Cursor => self.dynamic_cursor = None,
-                    ColorSlot::SelBg => self.dynamic_selection_bg = None,
-                    ColorSlot::SelFg => self.dynamic_selection_fg = None,
-                    ColorSlot::Palette(idx) => {
-                        self.dynamic_palette.remove(&idx);
-                    }
+                let changed = match slot {
+                    ColorSlot::Fg => self.dynamic_fg.take().is_some(),
+                    ColorSlot::Bg => self.dynamic_bg.take().is_some(),
+                    ColorSlot::Cursor => self.dynamic_cursor.take().is_some(),
+                    ColorSlot::SelBg => self.dynamic_selection_bg.take().is_some(),
+                    ColorSlot::SelFg => self.dynamic_selection_fg.take().is_some(),
+                    ColorSlot::Palette(idx) => self.dynamic_palette.remove(&idx).is_some(),
+                };
+                if changed {
+                    self.grid.mark_dirty();
                 }
             } else if let Some(rgb) = parse_osc_color_spec(val) {
-                match slot {
-                    ColorSlot::Fg => self.dynamic_fg = Some(rgb),
-                    ColorSlot::Bg => self.dynamic_bg = Some(rgb),
-                    ColorSlot::Cursor => self.dynamic_cursor = Some(rgb),
-                    ColorSlot::SelBg => self.dynamic_selection_bg = Some(rgb),
-                    ColorSlot::SelFg => self.dynamic_selection_fg = Some(rgb),
-                    ColorSlot::Palette(idx) => {
-                        self.dynamic_palette.insert(idx, rgb);
-                    }
+                let changed = match slot {
+                    ColorSlot::Fg => self.dynamic_fg.replace(rgb) != Some(rgb),
+                    ColorSlot::Bg => self.dynamic_bg.replace(rgb) != Some(rgb),
+                    ColorSlot::Cursor => self.dynamic_cursor.replace(rgb) != Some(rgb),
+                    ColorSlot::SelBg => self.dynamic_selection_bg.replace(rgb) != Some(rgb),
+                    ColorSlot::SelFg => self.dynamic_selection_fg.replace(rgb) != Some(rgb),
+                    ColorSlot::Palette(idx) => self.dynamic_palette.insert(idx, rgb) != Some(rgb),
+                };
+                if changed {
+                    self.grid.mark_dirty();
                 }
             }
         }
@@ -2649,7 +2850,9 @@ impl TerminalState {
                 let active = self.grid.active_mut();
                 active.record_prompt_mark();
                 active.semantic_zone = SemanticZone::Prompt;
-                self.progress = None;
+                if self.progress.take().is_some() {
+                    self.grid.mark_dirty();
+                }
                 self.progress_updated_at = None;
             }
             b"B" => {
@@ -2666,7 +2869,9 @@ impl TerminalState {
                 let active = self.grid.active_mut();
                 active.complete_last_prompt_mark(exit_code);
                 active.semantic_zone = SemanticZone::Idle;
-                self.progress = None;
+                if self.progress.take().is_some() {
+                    self.grid.mark_dirty();
+                }
                 self.progress_updated_at = None;
             }
             b"P" if is_633 => {
@@ -3129,9 +3334,8 @@ impl TerminalState {
         let cur_col = self.grid.active().cursor.col;
 
         let mut candidate_ids: Vec<u32> = Vec::new();
-        let changed: bool;
 
-        match kind {
+        let changed = match kind {
             'a' => {
                 // Delete all visible placements on the active screen.
                 let active = self.grid.active_mut();
@@ -3152,8 +3356,12 @@ impl TerminalState {
                     active.images_dirty = true;
                 }
                 if free_data {
+                    let vp_before = self.grid.virtual_placements.len();
                     let all_ids: Vec<u32> = self.grid.kitty_images.keys().copied().collect();
                     self.grid.virtual_placements.clear();
+                    if self.grid.virtual_placements.len() != vp_before {
+                        self.grid.active_mut().images_dirty = true;
+                    }
                     for id in all_ids {
                         if !self.grid.is_kitty_image_referenced(id) {
                             self.grid.remove_stored_kitty_image(id);
@@ -3174,7 +3382,8 @@ impl TerminalState {
                     !(p.image_id == target_id
                         && (params.placement_id == 0 || p.placement_id == params.placement_id))
                 });
-                changed = active.images.len() != before;
+                let images_changed = active.images.len() != before;
+                let vp_before = self.grid.virtual_placements.len();
                 if params.placement_id == 0 {
                     self.grid
                         .virtual_placements
@@ -3184,6 +3393,7 @@ impl TerminalState {
                         .virtual_placements
                         .remove(&(target_id, params.placement_id));
                 }
+                images_changed || self.grid.virtual_placements.len() != vp_before
             }
             'n' => {
                 let Some(&target_id) = self.grid.kitty_number_to_id.get(&params.image_number)
@@ -3197,7 +3407,8 @@ impl TerminalState {
                     !(p.image_id == target_id
                         && (params.placement_id == 0 || p.placement_id == params.placement_id))
                 });
-                changed = active.images.len() != before;
+                let images_changed = active.images.len() != before;
+                let vp_before = self.grid.virtual_placements.len();
                 if params.placement_id == 0 {
                     self.grid
                         .virtual_placements
@@ -3207,6 +3418,7 @@ impl TerminalState {
                         .virtual_placements
                         .remove(&(target_id, params.placement_id));
                 }
+                images_changed || self.grid.virtual_placements.len() != vp_before
             }
             'c' => {
                 let active = self.grid.active_mut();
@@ -3221,7 +3433,7 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                active.images.len() != before
             }
             'p' | 'q' => {
                 // 1-based cell coordinates `(y, x)`, plus `z_index` match for `q`.
@@ -3244,7 +3456,7 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                active.images.len() != before
             }
             'r' => {
                 let lo = params.x;
@@ -3262,15 +3474,17 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                let images_changed = active.images.len() != before;
                 for &id in self.grid.kitty_images.keys() {
                     if id >= lo && id <= hi {
                         candidate_ids.push(id);
                     }
                 }
+                let vp_before = self.grid.virtual_placements.len();
                 self.grid
                     .virtual_placements
                     .retain(|&(iid, _), _| !(iid >= lo && iid <= hi));
+                images_changed || self.grid.virtual_placements.len() != vp_before
             }
             'x' => {
                 if params.x == 0 {
@@ -3293,7 +3507,7 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                active.images.len() != before
             }
             'y' => {
                 if params.y == 0 {
@@ -3314,7 +3528,7 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                active.images.len() != before
             }
             'z' => {
                 let active = self.grid.active_mut();
@@ -3331,7 +3545,7 @@ impl TerminalState {
                         true
                     }
                 });
-                changed = active.images.len() != before;
+                active.images.len() != before
             }
             'f' => {
                 let target_ids: Vec<u32> = if params.image_id != 0 {
@@ -3391,7 +3605,7 @@ impl TerminalState {
                 return;
             }
             _ => return,
-        }
+        };
 
         if changed {
             self.grid.active_mut().images_dirty = true;

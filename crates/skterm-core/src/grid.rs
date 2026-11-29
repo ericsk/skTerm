@@ -677,6 +677,9 @@ pub struct ScreenBuffer {
     pub scroll_offset: usize,
     pub images: Vec<GraphicImage>,
     pub images_dirty: bool,
+    /// Tracks visible non-cell state changes (cursor movement/visibility/shape, alt-screen
+    /// transitions, viewport scroll, prompt marks, dynamic colors, progress bar, resize).
+    pub state_dirty: bool,
     pub last_placeholder_pos: Option<(usize, usize)>,
     pub last_grapheme_pos: Option<(usize, usize)>,
     pub tab_stops: Vec<bool>,
@@ -701,12 +704,19 @@ impl ScreenBuffer {
             scroll_offset: 0,
             images: Vec::new(),
             images_dirty: false,
+            state_dirty: false,
             last_placeholder_pos: None,
             last_grapheme_pos: None,
             tab_stops,
             prompt_marks: VecDeque::new(),
             semantic_zone: SemanticZone::Idle,
         }
+    }
+
+    /// Mark non-cell visible state on this buffer dirty so the next presentation check repaints.
+    #[inline]
+    pub fn mark_dirty(&mut self) {
+        self.state_dirty = true;
     }
 
     /// Return the multi-codepoint grapheme cluster stored at live grid `(row, col)`, if any.
@@ -739,6 +749,7 @@ impl ScreenBuffer {
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
+        self.state_dirty = true;
     }
 
     fn resize_tab_stops(&mut self, new_cols: usize) {
@@ -772,6 +783,7 @@ impl ScreenBuffer {
     }
 
     pub fn advance_tab(&mut self, count: usize) {
+        let old_col = self.cursor.col;
         let max_col = self.cols.saturating_sub(1);
         for _ in 0..count.max(1) {
             let next = ((self.cursor.col + 1)..self.cols)
@@ -779,12 +791,16 @@ impl ScreenBuffer {
                 .unwrap_or(max_col);
             self.cursor.col = next.min(max_col);
         }
+        if self.cursor.col != old_col {
+            self.state_dirty = true;
+        }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
     }
 
     pub fn backward_tab(&mut self, count: usize) {
+        let old_col = self.cursor.col;
         for _ in 0..count.max(1) {
             if self.cursor.col == 0 {
                 break;
@@ -794,6 +810,9 @@ impl ScreenBuffer {
                 .find(|&c| self.tab_stops.get(c).copied().unwrap_or(false))
                 .unwrap_or(0);
             self.cursor.col = prev;
+        }
+        if self.cursor.col != old_col {
+            self.state_dirty = true;
         }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
@@ -892,6 +911,7 @@ impl ScreenBuffer {
                 .retain(|m| m.row >= min_row && m.row < new_rows as isize);
         }
 
+        let old_rows = self.rows;
         self.rows = new_rows;
         self.scroll_region = (0, new_rows.saturating_sub(1));
         self.cursor.row = self.cursor.row.min(new_rows.saturating_sub(1));
@@ -900,6 +920,9 @@ impl ScreenBuffer {
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
         self.selection = None;
+        if new_rows != old_rows {
+            self.state_dirty = true;
+        }
     }
 
     /// Resize without reflow (truncate/pad cells), suitable for Alternate Screen Buffer.
@@ -908,6 +931,8 @@ impl ScreenBuffer {
             return;
         }
 
+        let old_rows = self.rows;
+        let old_cols = self.cols;
         for row in &mut self.grid {
             row.resize(new_cols);
         }
@@ -971,6 +996,9 @@ impl ScreenBuffer {
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
         self.selection = None;
+        if new_rows != old_rows || new_cols != old_cols {
+            self.state_dirty = true;
+        }
     }
 
     /// Full buffer reflow for column width changes (split panes, window resizing).
@@ -1377,6 +1405,7 @@ impl ScreenBuffer {
     }
 
     pub fn scroll_display(&mut self, delta: isize) {
+        let old_offset = self.scroll_offset;
         let max_scroll = self.scrollback.len();
         if delta > 0 {
             self.scroll_offset = self
@@ -1385,6 +1414,9 @@ impl ScreenBuffer {
                 .min(max_scroll);
         } else {
             self.scroll_offset = self.scroll_offset.saturating_sub((-delta) as usize);
+        }
+        if self.scroll_offset != old_offset {
+            self.state_dirty = true;
         }
     }
 
@@ -1505,19 +1537,27 @@ impl ScreenBuffer {
     }
 
     pub fn move_cursor(&mut self, row: usize, col: usize) {
+        let old = (self.cursor.row, self.cursor.col);
         self.cursor.row = row.min(self.rows.saturating_sub(1));
         self.cursor.col = col.min(self.cols.saturating_sub(1));
+        if (self.cursor.row, self.cursor.col) != old {
+            self.state_dirty = true;
+        }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
     }
 
     pub fn move_up(&mut self, n: usize) {
+        let old_row = self.cursor.row;
         let (top, _) = self.scroll_region;
         if self.cursor.row >= top {
             self.cursor.row = self.cursor.row.saturating_sub(n).max(top);
         } else {
             self.cursor.row = self.cursor.row.saturating_sub(n);
+        }
+        if self.cursor.row != old_row {
+            self.state_dirty = true;
         }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
@@ -1525,11 +1565,15 @@ impl ScreenBuffer {
     }
 
     pub fn move_down(&mut self, n: usize) {
+        let old_row = self.cursor.row;
         let (_, bottom) = self.scroll_region;
         if self.cursor.row <= bottom {
             self.cursor.row = (self.cursor.row + n).min(bottom);
         } else {
             self.cursor.row = (self.cursor.row + n).min(self.rows.saturating_sub(1));
+        }
+        if self.cursor.row != old_row {
+            self.state_dirty = true;
         }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
@@ -1537,14 +1581,22 @@ impl ScreenBuffer {
     }
 
     pub fn move_forward(&mut self, n: usize) {
+        let old_col = self.cursor.col;
         self.cursor.col = (self.cursor.col + n).min(self.cols.saturating_sub(1));
+        if self.cursor.col != old_col {
+            self.state_dirty = true;
+        }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
     }
 
     pub fn move_backward(&mut self, n: usize) {
+        let old_col = self.cursor.col;
         self.cursor.col = self.cursor.col.saturating_sub(n);
+        if self.cursor.col != old_col {
+            self.state_dirty = true;
+        }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
@@ -1560,6 +1612,7 @@ impl ScreenBuffer {
             self.scroll_up_with_bg(1, bg);
         } else if self.cursor.row < self.rows.saturating_sub(1) {
             self.cursor.row += 1;
+            self.state_dirty = true;
         }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
@@ -1572,7 +1625,10 @@ impl ScreenBuffer {
 
     pub fn newline_with_bg(&mut self, bg: Color) {
         self.linefeed_with_bg(bg);
-        self.cursor.col = 0;
+        if self.cursor.col != 0 {
+            self.cursor.col = 0;
+            self.state_dirty = true;
+        }
         self.cursor.pending_wrap = false;
         self.last_placeholder_pos = None;
         self.last_grapheme_pos = None;
@@ -2052,6 +2108,7 @@ impl ScreenBuffer {
                 .insert(CellFlags::WRAP_SPACER);
             self.grid[self.cursor.row].clear_cell_grapheme(self.cursor.col);
             self.grid[self.cursor.row].is_wrapped = true;
+            self.grid[self.cursor.row].is_dirty = true;
             self.newline_with_bg(bg);
         }
 
@@ -2369,6 +2426,7 @@ impl ScreenBuffer {
             3 => {
                 // Per xterm / Ghostty spec, CSI 3 J clears scrollback history ONLY,
                 // leaving the visible screen intact.
+                let had_scrollback = !self.scrollback.is_empty() || self.scroll_offset != 0;
                 self.scrollback.clear();
                 self.scroll_offset = 0;
                 let prev_len = self.images.len();
@@ -2377,7 +2435,11 @@ impl ScreenBuffer {
                 if self.images.len() != prev_len {
                     self.images_dirty = true;
                 }
+                let marks_before = self.prompt_marks.len();
                 self.prompt_marks.retain(|m| m.row >= 0);
+                if had_scrollback || self.prompt_marks.len() != marks_before {
+                    self.state_dirty = true;
+                }
             }
             _ => {}
         }
@@ -2771,12 +2833,16 @@ impl ScreenBuffer {
 
     /// Adjust `scroll_offset` so that `global_row` is visible on screen.
     pub fn scroll_to_global_row(&mut self, global_row: usize) {
+        let old_offset = self.scroll_offset;
         let total_scrollback = self.scrollback.len();
         let desired_top = global_row.saturating_sub(self.rows / 2);
         let new_offset = total_scrollback
             .saturating_sub(desired_top)
             .min(total_scrollback);
         self.scroll_offset = new_offset;
+        if self.scroll_offset != old_offset {
+            self.state_dirty = true;
+        }
     }
 
     /// Record a semantic prompt mark (`OSC 133;A` / `OSC 633;A` / `OSC 1337;SetMark`) at the
@@ -2785,13 +2851,17 @@ impl ScreenBuffer {
         let cur_row = self.cursor.row as isize;
         if let Some(last) = self.prompt_marks.back_mut() {
             if last.row == cur_row {
-                last.exit_code = None;
+                if last.exit_code.take().is_some() {
+                    self.state_dirty = true;
+                }
                 return;
             }
         }
         // Keep `prompt_marks` sorted by `row` if the cursor jumped upward before emitting `133;A`.
         if let Some(pos) = self.prompt_marks.iter().position(|m| m.row == cur_row) {
-            self.prompt_marks[pos].exit_code = None;
+            if self.prompt_marks[pos].exit_code.take().is_some() {
+                self.state_dirty = true;
+            }
             return;
         }
         let max_marks = self
@@ -2809,6 +2879,7 @@ impl ScreenBuffer {
                 exit_code: None,
             },
         );
+        self.state_dirty = true;
     }
 
     /// Attach a command exit code (`OSC 133;D;<exit>` / `OSC 633;D;<exit>`) to the most recent
@@ -2821,9 +2892,15 @@ impl ScreenBuffer {
             .rev()
             .find(|m| m.row <= cur_row)
         {
-            mark.exit_code = exit_code;
+            if mark.exit_code != exit_code {
+                mark.exit_code = exit_code;
+                self.state_dirty = true;
+            }
         } else if let Some(mark) = self.prompt_marks.back_mut() {
-            mark.exit_code = exit_code;
+            if mark.exit_code != exit_code {
+                mark.exit_code = exit_code;
+                self.state_dirty = true;
+            }
         }
     }
 
@@ -2859,6 +2936,7 @@ impl ScreenBuffer {
         }
         if let Some(target) = best {
             self.scroll_offset = target;
+            self.state_dirty = true;
             true
         } else {
             false
@@ -2883,6 +2961,7 @@ impl ScreenBuffer {
             }
         }
         self.scroll_offset = best.unwrap_or(0);
+        self.state_dirty = true;
         true
     }
 }
@@ -3184,12 +3263,27 @@ impl ScreenGrid {
     }
 
     pub fn set_alternate(&mut self, alt: bool) {
-        self.is_alternate = alt;
+        if self.is_alternate != alt {
+            self.is_alternate = alt;
+            self.active_mut().state_dirty = true;
+        }
     }
 
     pub fn set_cursor_shape(&mut self, shape: CursorShape) {
-        self.primary.cursor.shape = shape;
-        self.alternate.cursor.shape = shape;
+        if self.primary.cursor.shape != shape {
+            self.primary.cursor.shape = shape;
+            self.primary.state_dirty = true;
+        }
+        if self.alternate.cursor.shape != shape {
+            self.alternate.cursor.shape = shape;
+            self.alternate.state_dirty = true;
+        }
+    }
+
+    /// Mark the active screen buffer's non-cell visible state dirty so render recovery paths repaint.
+    #[inline]
+    pub fn mark_dirty(&mut self) {
+        self.active_mut().state_dirty = true;
     }
 
     pub fn set_cell_pixel_size(&mut self, cell_w: f32, cell_h: f32) {
@@ -3206,11 +3300,12 @@ impl ScreenGrid {
 
     pub fn is_dirty(&self) -> bool {
         let active = self.active();
-        active.images_dirty || active.grid.iter().any(|r| r.is_dirty)
+        active.state_dirty || active.images_dirty || active.grid.iter().any(|r| r.is_dirty)
     }
 
     pub fn clear_dirty(&mut self) {
         let active = self.active_mut();
+        active.state_dirty = false;
         active.images_dirty = false;
         for row in &mut active.grid {
             row.is_dirty = false;

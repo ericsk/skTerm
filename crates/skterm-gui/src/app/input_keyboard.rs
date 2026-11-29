@@ -36,15 +36,15 @@ impl App {
                 }
                 if self.editing_agent_pane.is_some() {
                     self.insert_editing_text(&text);
-                    if let Some(session) = self.sessions.get(&window_id) {
-                        session.window.request_redraw();
+                    if let Some(session) = self.sessions.get_mut(&window_id) {
+                        session.request_redraw();
                     }
                 } else if let Some(session) = self.sessions.get_mut(&window_id) {
                     if session.search_open {
                         session.search_query.push_str(&text);
                         session.update_search_matches();
                         session.update_ime_position(tab_bar_h, &self.ime_preedit);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     } else {
                         let mut pty_updated = false;
                         let mut status_changed = false;
@@ -67,8 +67,9 @@ impl App {
                         if status_changed {
                             session.last_tab_label_refresh = None;
                         }
+                        let recovered_occlusion = session.recover_exhausted_occlusion_on_input();
                         session.update_ime_position(tab_bar_h, &self.ime_preedit);
-                        if need_immediate_redraw {
+                        if need_immediate_redraw || recovered_occlusion {
                             session.request_redraw();
                         } else if pty_updated || status_changed {
                             session.request_output_redraw();
@@ -94,10 +95,10 @@ impl App {
                             }
                         }
                         session.update_ime_position(tab_bar_h, &self.ime_preedit);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
-                } else if let Some(session) = self.sessions.get(&window_id) {
-                    session.window.request_redraw();
+                } else if let Some(session) = self.sessions.get_mut(&window_id) {
+                    session.request_redraw();
                 }
             }
             Ime::Enabled => {
@@ -112,8 +113,8 @@ impl App {
                 self.ime_preedit.clear();
                 self.ime_preedit_cursor = None;
                 if had_preedit {
-                    if let Some(session) = self.sessions.get(&window_id) {
-                        session.window.request_redraw();
+                    if let Some(session) = self.sessions.get_mut(&window_id) {
+                        session.request_redraw();
                     }
                 }
             }
@@ -202,7 +203,7 @@ impl App {
                 if session.menu_open {
                     session.menu_open = false;
                     session.menu_hovered_idx = None;
-                    session.window.request_redraw();
+                    session.request_redraw();
                     self.last_consumed_shortcut_key = Some(event.physical_key);
                     return;
                 }
@@ -242,7 +243,7 @@ impl App {
                                 };
                             }
                             target_session.sync_all_pane_sizes(tab_bar_h);
-                            target_session.window.request_redraw();
+                            target_session.request_redraw();
                         }
                         return;
                     }
@@ -261,7 +262,7 @@ impl App {
                 if let Some(idx) = final_idx {
                     session.workspace.select_tab(idx);
                     session.sync_all_pane_sizes(tab_bar_h);
-                    session.window.request_redraw();
+                    session.request_redraw();
                 }
             }
             return;
@@ -282,7 +283,7 @@ impl App {
                     session.workspace.next_tab();
                 }
                 session.sync_all_pane_sizes(tab_bar_h);
-                session.window.request_redraw();
+                session.request_redraw();
             }
             return;
         }
@@ -314,7 +315,7 @@ impl App {
                                 let _ = session.renderer.update_font_size(cur_pt + 1.0);
                             }
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -324,7 +325,7 @@ impl App {
                             let cur_pt = session.renderer.font_size_pt;
                             let _ = session.renderer.update_font_size((cur_pt - 1.0).max(8.0));
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -334,7 +335,7 @@ impl App {
                             let def_pt = self.config_manager.current_config.font.size;
                             let _ = session.renderer.update_font_size(def_pt);
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -361,7 +362,7 @@ impl App {
                             }
                         }
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                     return;
                 }
@@ -420,7 +421,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&window_id) {
                         session.workspace.toggle_zoom_active_pane();
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     }
                 }
@@ -428,7 +429,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&window_id) {
                         session.workspace.adjust_active_pane_ratio(-0.05);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     }
                 }
@@ -436,7 +437,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&window_id) {
                         session.workspace.adjust_active_pane_ratio(0.05);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     }
                 }
@@ -444,7 +445,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&window_id) {
                         session.workspace.adjust_active_pane_ratio(-0.05);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     }
                 }
@@ -452,7 +453,7 @@ impl App {
                     if let Some(session) = self.sessions.get_mut(&window_id) {
                         session.workspace.adjust_active_pane_ratio(0.05);
                         session.sync_all_pane_sizes(tab_bar_h);
-                        session.window.request_redraw();
+                        session.request_redraw();
                         return;
                     }
                 }
@@ -463,7 +464,7 @@ impl App {
                                 if !term.grid().is_alternate {
                                     if term.grid_mut().active_mut().scroll_to_prev_prompt() {
                                         session.last_scroll_time = Some(Instant::now());
-                                        session.window.request_redraw();
+                                        session.request_redraw();
                                     }
                                     return;
                                 }
@@ -478,7 +479,7 @@ impl App {
                                 if !term.grid().is_alternate {
                                     if term.grid_mut().active_mut().scroll_to_next_prompt() {
                                         session.last_scroll_time = Some(Instant::now());
-                                        session.window.request_redraw();
+                                        session.request_redraw();
                                     }
                                     return;
                                 }
@@ -495,7 +496,7 @@ impl App {
                                     .active_mut()
                                     .scroll_display(page_lines as isize);
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 return;
                             }
                         }
@@ -510,7 +511,7 @@ impl App {
                                     .active_mut()
                                     .scroll_display(-(page_lines as isize));
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 return;
                             }
                         }
@@ -523,7 +524,7 @@ impl App {
                                 let max_scroll = term.grid().active().scrollback.len();
                                 term.grid_mut().active_mut().scroll_offset = max_scroll;
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 return;
                             }
                         }
@@ -535,7 +536,7 @@ impl App {
                             if let Some(term) = tab.active_terminal_mut() {
                                 term.grid_mut().active_mut().scroll_offset = 0;
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 return;
                             }
                         }
@@ -554,7 +555,7 @@ impl App {
                         if let Some(session) = self.sessions.get_mut(&window_id) {
                             session.workspace.toggle_zoom_active_pane();
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                             return;
                         }
                     }
@@ -565,7 +566,7 @@ impl App {
                             if let Some(tab) = session.workspace.active_tab_mut() {
                                 if let Some(term) = tab.active_terminal_mut() {
                                     term.grid_mut().active_mut().select_all();
-                                    session.window.request_redraw();
+                                    session.request_redraw();
                                 }
                             }
                         }
@@ -581,10 +582,10 @@ impl App {
                                 .new_tab_with_options(24, 80, scrollback, pty_opts);
                             session.last_tab_label_refresh = None;
                         }
-                        let new_tab_bar_h = self.get_tab_bar_height();
+                        let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                         if let Some(session) = self.sessions.get_mut(&window_id) {
                             session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -609,10 +610,10 @@ impl App {
                         if all_panes_closed {
                             self.handle_close_requested(event_loop, window_id);
                         } else {
-                            let new_tab_bar_h = self.get_tab_bar_height();
+                            let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
                             if let Some(session) = self.sessions.get_mut(&window_id) {
                                 session.sync_all_pane_sizes(new_tab_bar_h);
-                                session.window.request_redraw();
+                                session.request_redraw();
                             }
                         }
                         return;
@@ -633,7 +634,7 @@ impl App {
                                 .workspace
                                 .split_active_pane(dir, 24, 80, scrollback, pty_opts);
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -653,7 +654,7 @@ impl App {
                                 pty_opts,
                             );
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -667,7 +668,7 @@ impl App {
                                 tab.focus_prev();
                             }
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -681,7 +682,7 @@ impl App {
                                 tab.focus_next();
                             }
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -704,7 +705,7 @@ impl App {
                                 if let Some(term) = tab.active_terminal_mut() {
                                     term.grid_mut().active_mut().clear_scrollback_and_screen();
                                     let _ = term.write_to_pty(b"\x0c");
-                                    session.window.request_redraw();
+                                    session.request_redraw();
                                 }
                             }
                         }
@@ -720,7 +721,7 @@ impl App {
                                 session.search_matches.clear();
                                 session.active_search_idx = None;
                             }
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -729,7 +730,7 @@ impl App {
                         if !self.sidebar_open {
                             self.toggle_sidebar();
                         }
-                        if let Some(session) = self.sessions.get(&window_id) {
+                        if let Some(session) = self.sessions.get_mut(&window_id) {
                             if let Some(tab) = session.workspace.active_tab() {
                                 let pane_id = tab.active_pane_id;
                                 let current = tab
@@ -741,7 +742,7 @@ impl App {
                                 self.editing_agent_text = current;
                                 self.editing_agent_cursor = self.editing_agent_text.chars().count();
                             }
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -754,7 +755,7 @@ impl App {
                                 let _ = session.renderer.update_font_size(cur_pt + 1.0);
                             }
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -763,7 +764,7 @@ impl App {
                             let cur_pt = session.renderer.font_size_pt;
                             let _ = session.renderer.update_font_size((cur_pt - 1.0).max(8.0));
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -772,7 +773,7 @@ impl App {
                             let def_pt = self.config_manager.current_config.font.size;
                             let _ = session.renderer.update_font_size(def_pt);
                             session.sync_all_pane_sizes(tab_bar_h);
-                            session.window.request_redraw();
+                            session.request_redraw();
                         }
                         return;
                     }
@@ -819,8 +820,8 @@ impl App {
                         self.editing_agent_pane = None;
                         self.ime_preedit.clear();
                         self.ime_preedit_cursor = None;
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
@@ -830,15 +831,15 @@ impl App {
                     }
                     Key::Named(NamedKey::Backspace) => {
                         self.backspace_editing_text();
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
                     Key::Named(NamedKey::Delete) => {
                         self.delete_editing_text();
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
@@ -848,8 +849,8 @@ impl App {
                         } else {
                             self.editing_agent_cursor = self.editing_agent_cursor.saturating_sub(1);
                         }
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
@@ -860,22 +861,22 @@ impl App {
                         } else {
                             self.editing_agent_cursor = (self.editing_agent_cursor + 1).min(len);
                         }
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
                     Key::Named(NamedKey::Home) => {
                         self.editing_agent_cursor = 0;
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
                     Key::Named(NamedKey::End) => {
                         self.editing_agent_cursor = self.editing_agent_text.chars().count();
-                        if let Some(s) = self.sessions.get(&window_id) {
-                            s.window.request_redraw();
+                        if let Some(s) = self.sessions.get_mut(&window_id) {
+                            s.request_redraw();
                         }
                         return;
                     }
@@ -884,15 +885,15 @@ impl App {
                             if let Key::Character(ref s) = event.logical_key {
                                 if s.eq_ignore_ascii_case("a") {
                                     self.editing_agent_cursor = 0;
-                                    if let Some(sess) = self.sessions.get(&window_id) {
-                                        sess.window.request_redraw();
+                                    if let Some(sess) = self.sessions.get_mut(&window_id) {
+                                        sess.request_redraw();
                                     }
                                     return;
                                 } else if s.eq_ignore_ascii_case("e") {
                                     self.editing_agent_cursor =
                                         self.editing_agent_text.chars().count();
-                                    if let Some(sess) = self.sessions.get(&window_id) {
-                                        sess.window.request_redraw();
+                                    if let Some(sess) = self.sessions.get_mut(&window_id) {
+                                        sess.request_redraw();
                                     }
                                     return;
                                 }
@@ -903,8 +904,8 @@ impl App {
                                     text.chars().filter(|c| !c.is_control()).collect();
                                 if !filtered.is_empty() {
                                     self.insert_editing_text(&filtered);
-                                    if let Some(s) = self.sessions.get(&window_id) {
-                                        s.window.request_redraw();
+                                    if let Some(s) = self.sessions.get_mut(&window_id) {
+                                        s.request_redraw();
                                     }
                                     return;
                                 }
@@ -934,7 +935,7 @@ impl App {
                             session.search_open = false;
                             session.search_matches.clear();
                             session.active_search_idx = None;
-                            session.window.request_redraw();
+                            session.request_redraw();
                             return;
                         }
                         Key::Named(NamedKey::Enter) => {
@@ -943,13 +944,13 @@ impl App {
                             } else {
                                 session.next_search_match();
                             }
-                            session.window.request_redraw();
+                            session.request_redraw();
                             return;
                         }
                         Key::Named(NamedKey::Backspace) => {
                             session.search_query.pop();
                             session.update_search_matches();
-                            session.window.request_redraw();
+                            session.request_redraw();
                             return;
                         }
                         _ => {
@@ -960,7 +961,7 @@ impl App {
                                     if !filtered.is_empty() {
                                         session.search_query.push_str(&filtered);
                                         session.update_search_matches();
-                                        session.window.request_redraw();
+                                        session.request_redraw();
                                         return;
                                     }
                                 }
@@ -998,7 +999,7 @@ impl App {
                                     .active_mut()
                                     .scroll_display(page_lines as isize);
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 self.last_consumed_shortcut_key = Some(event.physical_key);
                                 return;
                             }
@@ -1014,7 +1015,7 @@ impl App {
                                     .active_mut()
                                     .scroll_display(-(page_lines as isize));
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 self.last_consumed_shortcut_key = Some(event.physical_key);
                                 return;
                             }
@@ -1028,7 +1029,7 @@ impl App {
                                 let max_scroll = term.grid().active().scrollback.len();
                                 term.grid_mut().active_mut().scroll_offset = max_scroll;
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 self.last_consumed_shortcut_key = Some(event.physical_key);
                                 return;
                             }
@@ -1041,7 +1042,7 @@ impl App {
                             if let Some(term) = tab.active_terminal_mut() {
                                 term.grid_mut().active_mut().scroll_offset = 0;
                                 session.last_scroll_time = Some(Instant::now());
-                                session.window.request_redraw();
+                                session.request_redraw();
                                 self.last_consumed_shortcut_key = Some(event.physical_key);
                                 return;
                             }
@@ -1087,7 +1088,8 @@ impl App {
             if status_changed {
                 session.last_tab_label_refresh = None;
             }
-            if was_scrolled {
+            let recovered_occlusion = session.recover_exhausted_occlusion_on_input();
+            if was_scrolled || recovered_occlusion {
                 session.request_redraw();
             } else if pty_updated || status_changed {
                 session.request_output_redraw();

@@ -412,4 +412,21 @@ mod tests {
         assert_eq!(p.poll(at(t0, 517)), PacerPoll::RedrawNow);
         assert!(!p.is_pending());
     }
+
+    #[test]
+    fn schedule_retry_stamped_at_failure_time_prevents_timeout_spin() {
+        let t0 = Instant::now();
+        let mut p = FramePacer::new(HZ60, t0);
+        // If `frame_start` was at t0 and `Timeout` returned 1000ms later,
+        // stamping `schedule_retry(now)` (1000ms) rather than stale `frame_start` (0ms)
+        // enforces a full refresh interval before retrying instead of spinning immediately.
+        let timeout_returned = at(t0, 1000);
+        p.schedule_retry(timeout_returned);
+        assert_eq!(
+            p.poll(timeout_returned),
+            PacerPoll::WakeAt(timeout_returned + HZ60)
+        );
+        assert_eq!(p.poll(at(t0, 1017)), PacerPoll::RedrawNow);
+        assert!(!p.is_pending());
+    }
 }

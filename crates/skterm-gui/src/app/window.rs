@@ -360,8 +360,11 @@ impl App {
             top_right_hover: false,
             ai_btn_hovered: false,
             prefs_btn_hovered: false,
-            redraw_queued: true,
+            redraw_queued: false,
             is_occluded: false,
+            os_occluded: false,
+            occlusion_retry_at: None,
+            occlusion_retries: 0,
             is_window_focused: true,
             focused_pane_target: None,
             active_toast: None,
@@ -370,6 +373,7 @@ impl App {
         };
         session.sync_focus_events();
         session.update_ime_position(tab_bar_h, "");
+        session.request_redraw();
 
         self.sessions.insert(window_id, session);
         self.session_order.push(window_id);
@@ -380,13 +384,13 @@ impl App {
             // Sync pane sizes using the active session's real tab bar height and
             // present an initial themed frame before revealing the Win32 window so
             // DWM never flashes an unpainted background or intermediate size.
-            let actual_tab_bar_h = self.get_tab_bar_height();
+            let actual_tab_bar_h = self.get_tab_bar_height_for(window_id);
             if let Some(session) = self.sessions.get_mut(&window_id) {
                 session.sync_all_pane_sizes(actual_tab_bar_h);
             }
             self.handle_redraw_requested(window_id, actual_tab_bar_h);
             if let Some(session) = self.sessions.get_mut(&window_id) {
-                session.is_occluded = false;
+                session.clear_occlusion();
                 session.window.set_visible(true);
                 if existing_geometry.is_none() {
                     match self
@@ -403,7 +407,7 @@ impl App {
                         _ => {}
                     }
                 }
-                session.window.request_redraw();
+                session.request_redraw();
             }
         }
 
@@ -484,7 +488,8 @@ impl App {
             info!("All terminal windows closed, exiting.");
             event_loop.exit();
         } else if self.active_session_id == Some(window_id) {
-            self.active_session_id = self.sessions.keys().next().copied();
+            self.active_session_id =
+                super::resolve_fallback_active_session(&self.session_order, &self.sessions);
         }
     }
 
@@ -537,7 +542,7 @@ impl App {
                     style_macos_tab_bar(win_ptr);
                 }
             }
-            session.is_occluded = false;
+            session.clear_transient_occlusion();
             session.request_redraw();
         }
         self.record_session_window_position(window_id);
@@ -553,7 +558,7 @@ impl App {
         if let Some(session) = self.sessions.get_mut(&window_id) {
             let _ = session.renderer.update_scale_factor(scale_factor as f32);
             session.sync_all_pane_sizes(tab_bar_h);
-            session.is_occluded = false;
+            session.clear_transient_occlusion();
             session.request_redraw();
         }
     }
@@ -609,7 +614,7 @@ impl App {
                 }
             }
             if session.hovered_hyperlink.is_some() {
-                session.window.request_redraw();
+                session.request_redraw();
             }
         }
     }

@@ -380,12 +380,15 @@ impl Terminal {
     pub fn poll_pty(&mut self) -> bool {
         /// Roughly a few frames' worth of output at typical terminal throughput.
         const MAX_BYTES_PER_POLL: usize = 4 * 1024 * 1024;
+        self.poll_pty_with_limit(MAX_BYTES_PER_POLL)
+    }
 
+    fn poll_pty_with_limit(&mut self, max_bytes: usize) -> bool {
         let mut buf = std::mem::take(&mut self.read_buf);
         buf.clear();
 
         if let Some(pty) = &self.pty {
-            while buf.len() < MAX_BYTES_PER_POLL {
+            while buf.len() < max_bytes {
                 match pty.try_recv() {
                     Some(PtyEvent::Output(bytes)) => buf.extend_from_slice(&bytes),
                     Some(PtyEvent::Exit(code)) => {
@@ -411,9 +414,23 @@ impl Terminal {
             }
         }
 
+        // If draining hit `max_bytes` while unread chunks remain queued in the PTY channel,
+        // re-trigger the wakeup callback so the event loop drains the backlog immediately
+        // instead of waiting for the next output chunk or liveness timer.
+        if let Some(pty) = &self.pty {
+            if pty.has_pending_events() {
+                pty.notify_wakeup();
+            }
+        }
+
         // Return the buffer so its capacity is reused next poll.
         self.read_buf = buf;
         had_data
+    }
+
+    /// Returns `true` if unread PTY events remain buffered in the underlying PTY channel.
+    pub fn has_pending_pty_output(&self) -> bool {
+        self.pty.as_ref().is_some_and(|p| p.has_pending_events())
     }
 
     /// Check if the attached PTY process has exited.
@@ -562,6 +579,7 @@ impl Terminal {
             if now.saturating_duration_since(updated_at) >= PROGRESS_TIMEOUT {
                 self.state.progress = None;
                 self.state.progress_updated_at = None;
+                self.state.grid.mark_dirty();
                 return true;
             }
         }
@@ -680,5 +698,66 @@ impl Terminal {
     /// Take and clear the `program_status_dirty` flag indicating that an OSC 7501 status record changed.
     pub fn take_program_status_dirty(&mut self) -> bool {
         std::mem::replace(&mut self.state.program_status_dirty, false)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn poll_pty_rewakes_when_backlog_exceeds_limit() {
+        let wakeups = Arc::new(AtomicUsize::new(0));
+        let wakeups_cb = Arc::clone(&wakeups);
+        let opts = PtySpawnOptions {
+            shell: Some("/bin/sh".to_string()),
+            args: vec![
+                "-c".to_string(),
+                "for i in 1 2 3 4 5 6; do printf '%02048d\\n' 0; done".to_string(),
+            ],
+            wakeup_cb: Some(Arc::new(move || {
+                wakeups_cb.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let mut term = Terminal::new_with_options(24, 80, 100, opts).expect("spawn test pty");
+
+        // Wait until the child exits and give the reader thread a moment to finish sending EOF + waking.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while term.is_child_alive() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !term.is_child_alive(),
+            "test shell should exit within timeout"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            term.has_pending_pty_output(),
+            "expected queued PTY events before polling"
+        );
+
+        // Reader thread has exited, so any new wakeup MUST come from `poll_pty_with_limit`.
+        wakeups.store(0, Ordering::SeqCst);
+        assert!(term.poll_pty_with_limit(512));
+        assert!(
+            term.has_pending_pty_output(),
+            "capped poll should leave remaining chunks or Exit event queued"
+        );
+        assert_eq!(
+            wakeups.load(Ordering::SeqCst),
+            1,
+            "poll_pty must re-trigger wakeup_cb when unread PTY backlog remains"
+        );
+
+        // Draining without hitting the cap empties the channel and triggers no extra wakeup.
+        wakeups.store(0, Ordering::SeqCst);
+        let _ = term.poll_pty();
+        assert!(!term.has_pending_pty_output());
+        assert_eq!(wakeups.load(Ordering::SeqCst), 0);
     }
 }

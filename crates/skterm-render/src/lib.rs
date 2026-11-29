@@ -16,11 +16,11 @@ pub use pipeline::{color_to_rgba, BgInstance, GlyphInstance, TerminalPipeline};
 pub use renderer::{
     cell_span_center_offset, cell_target_cells, char_display_cells, classify_image_z_layer,
     clip_image_quad_to_bounds, color_to_rgba_themed, color_to_rgba_with_dynamic_palette,
-    contrast_cursor_fg, for_each_ellipsized_glyph, partition_image_z_layers, text_display_cells,
-    wide_cell_center_offset, AgentPanelState, AgentSidebarItem, AgentStatus, ImageZLayer,
-    PaneRenderItem, PreeditOverlayLayout, RenderSurfaceOutcome, RenderTheme, ScrollbarMetrics,
-    TabItem, TermRenderer, TopDropdownMenu, TopDropdownMenuItem, TopRightButtons,
-    KITTY_Z_BELOW_BG_THRESHOLD,
+    contrast_cursor_fg, for_each_ellipsized_glyph, partition_image_z_layers,
+    select_surface_present_config, text_display_cells, wide_cell_center_offset, AgentPanelState,
+    AgentSidebarItem, AgentStatus, ImageZLayer, PaneRenderItem, PreeditOverlayLayout,
+    RenderSurfaceOutcome, RenderTheme, ScrollbarMetrics, TabItem, TermRenderer, TopDropdownMenu,
+    TopDropdownMenuItem, TopRightButtons, KITTY_Z_BELOW_BG_THRESHOLD,
 };
 
 /// skterm-render version and basic info
@@ -456,5 +456,59 @@ mod tests {
         assert_eq!(row.cell_grapheme(7), Some("\u{231A}\u{FE0E}"));
         assert_eq!(cell_target_cells(row.cells[7].flags), 1);
         assert_eq!(cell_span_center_offset(1, 9.0, 9.0), 0.0);
+    }
+
+    #[test]
+    fn test_select_surface_present_config() {
+        use wgpu::PresentMode;
+
+        // macOS always uses AutoVsync (resolves to Metal Fifo) + latency 2 (3 drawables)
+        assert_eq!(
+            select_surface_present_config(&[PresentMode::Fifo, PresentMode::Immediate], true),
+            (PresentMode::AutoVsync, 2)
+        );
+        assert_eq!(
+            select_surface_present_config(
+                &[
+                    PresentMode::Mailbox,
+                    PresentMode::Immediate,
+                    PresentMode::Fifo
+                ],
+                true
+            ),
+            (PresentMode::AutoVsync, 2)
+        );
+
+        // Non-macOS keeps Mailbox -> AutoNoVsync -> Immediate -> AutoVsync priority + latency 1
+        assert_eq!(
+            select_surface_present_config(
+                &[
+                    PresentMode::Fifo,
+                    PresentMode::Immediate,
+                    PresentMode::Mailbox
+                ],
+                false
+            ),
+            (PresentMode::Mailbox, 1)
+        );
+        assert_eq!(
+            select_surface_present_config(
+                &[
+                    PresentMode::Fifo,
+                    PresentMode::Immediate,
+                    PresentMode::AutoNoVsync
+                ],
+                false
+            ),
+            (PresentMode::AutoNoVsync, 1)
+        );
+        assert_eq!(
+            select_surface_present_config(&[PresentMode::Fifo, PresentMode::Immediate], false),
+            (PresentMode::Immediate, 1)
+        );
+        assert_eq!(
+            select_surface_present_config(&[PresentMode::Fifo], false),
+            (PresentMode::AutoVsync, 1)
+        );
     }
 }

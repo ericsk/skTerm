@@ -62,6 +62,23 @@ pub(crate) fn compute_tab_bar_height(tab_bar_style: &str, tab_count: usize, scal
     }
 }
 
+/// Pick the fallback active session ID after one or more sessions close, preferring
+/// the most recently created surviving window in `session_order`.
+pub(crate) fn resolve_fallback_active_session<K, V>(
+    session_order: &[K],
+    sessions: &HashMap<K, V>,
+) -> Option<K>
+where
+    K: Copy + Eq + std::hash::Hash,
+{
+    session_order
+        .iter()
+        .rev()
+        .copied()
+        .find(|id| sessions.contains_key(id))
+        .or_else(|| sessions.keys().next().copied())
+}
+
 /// skTerm GUI Application instance managing multiple native window sessions or native tabs.
 pub struct App {
     pub config_manager: ConfigManager,
@@ -95,7 +112,10 @@ pub struct App {
     pub ime_preedit: String,
     pub ime_preedit_cursor: Option<(usize, usize)>,
     pub last_ime_commit_time: Option<Instant>,
-    pub event_proxy: Option<winit::event_loop::EventLoopProxy<AppEvent>>,
+    /// Shared via `Arc` rather than `EventLoopProxy::clone()` because on macOS
+    /// `winit 0.30.13`'s `EventLoopProxy::clone()` registers a new `CFRunLoopSource`
+    /// on the main runloop whose `Drop` only calls `CFRelease` without invalidating it.
+    pub event_proxy: Option<Arc<winit::event_loop::EventLoopProxy<AppEvent>>>,
     /// Set by PTY reader threads when they have queued output, cleared by the event
     /// loop when it drains. Ensures at most one `PtyWakeup` is in flight at a time
     /// instead of one per 64 KiB read.
@@ -174,13 +194,14 @@ impl App {
 
     pub fn run(mut self) -> anyhow::Result<()> {
         let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
-        let proxy = event_loop.create_proxy();
-        self.event_proxy = Some(proxy.clone());
-        crate::updater::set_update_event_proxy(proxy.clone());
+        let proxy = Arc::new(event_loop.create_proxy());
+        self.event_proxy = Some(Arc::clone(&proxy));
+        crate::updater::set_update_event_proxy(Arc::clone(&proxy));
         #[cfg(target_os = "macos")]
-        crate::macos_menu::set_event_proxy(proxy.clone());
+        crate::macos_menu::set_event_proxy(Arc::clone(&proxy));
+        let config_proxy = Arc::clone(&proxy);
         self.config_manager.set_wakeup(Arc::new(move || {
-            let _ = proxy.send_event(AppEvent::ConfigChanged);
+            let _ = config_proxy.send_event(AppEvent::ConfigChanged);
         }));
         // Sleep until something actually happens. `about_to_wait` re-arms a timer
         // whenever there is pending timed work (scrollbar fade, agent rescan,
@@ -239,13 +260,15 @@ impl App {
         let cwd = inherited_cwd.or_else(|| term_cfg.working_directory.clone());
 
         let wakeup_cb = self.event_proxy.as_ref().map(|p| {
-            let p = p.clone();
+            let p = Arc::clone(p);
             let pending = Arc::clone(&self.pty_wakeup_pending);
             Arc::new(move || {
-                // Coalesce: only send on a false->true transition. The event loop clears
-                // the flag before draining, so at most one wakeup is ever in flight even
-                // when several reader threads are producing output at full speed.
-                if !pending.swap(true, Ordering::AcqRel) {
+                // Coalesce: only send on a false->true transition. Both this swap and
+                // the main thread's clear-before-drain store use `Ordering::SeqCst` to
+                // prevent ARM64 Store-Load reordering (Dekker race) between the reader
+                // pushing PTY bytes + swapping `pending` and the main thread clearing
+                // `pending` + draining the channel.
+                if !pending.swap(true, Ordering::SeqCst) {
                     let _ = p.send_event(AppEvent::PtyWakeup);
                 }
             }) as Arc<dyn Fn() + Send + Sync>
@@ -262,8 +285,7 @@ impl App {
         }
     }
 
-    /// On macOS, native tabs are hosted in the system titlebar, so the internal canvas tab bar height is 0.
-    /// On Windows/Linux, return the inline tab bar height if multiple tabs exist.
+    /// Compute the inline tab bar height in physical pixels for the currently active window session.
     pub fn get_tab_bar_height(&self) -> f32 {
         let tab_bar_style = self
             .config_manager
@@ -279,6 +301,24 @@ impl App {
             .active_session()
             .map(|s| s.renderer.scale_factor)
             .unwrap_or(1.0);
+
+        compute_tab_bar_height(tab_bar_style, tab_count, scale)
+    }
+
+    /// Compute the inline tab bar height in physical pixels for a specific window session.
+    pub fn get_tab_bar_height_for(&self, window_id: WindowId) -> f32 {
+        let tab_bar_style = self
+            .config_manager
+            .current_config
+            .window
+            .tab_bar_style
+            .as_str();
+        let session = self
+            .sessions
+            .get(&window_id)
+            .or_else(|| self.active_session());
+        let tab_count = session.map(|s| s.workspace.tabs.len()).unwrap_or(0);
+        let scale = session.map(|s| s.renderer.scale_factor).unwrap_or(1.0);
 
         compute_tab_bar_height(tab_bar_style, tab_count, scale)
     }
@@ -299,10 +339,12 @@ impl App {
 impl ApplicationHandler<AppEvent> for App {
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, _cause: StartCause) {
         // On macOS, `new_events` runs in `kCFRunLoopAfterWaiting`, before `cleared()`
-        // drains `pending_redraw`. Flushing due paced frames here queues
-        // `window.request_redraw()` *before* `pending_redraw` is drained, so a
+        // drains `pending_redraw`. Flushing due paced frames and occlusion retries here
+        // queues `window.request_redraw()` *before* `pending_redraw` is drained, so a
         // timer-released frame is drawn on this pass of the runloop.
+        let now = Instant::now();
         for session in self.sessions.values_mut() {
+            let _ = session.poll_occlusion_retry(now);
             let _ = session.flush_paced_redraw();
         }
     }
@@ -310,9 +352,10 @@ impl ApplicationHandler<AppEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PtyWakeup => {
-                // Clear before draining: any output that arrives while we are polling
-                // will flip the flag again and schedule another wakeup, so nothing is lost.
-                self.pty_wakeup_pending.store(false, Ordering::Release);
+                // Clear with `SeqCst` before draining so ARM64 cannot reorder this store
+                // after the channel reads in `poll_all_ptys()` (Dekker Store-Load ordering
+                // paired with `SeqCst` swap in the PTY reader wakeup callback).
+                self.pty_wakeup_pending.store(false, Ordering::SeqCst);
                 let active_session = self.active_session_id;
                 let osc52_policy = self.config_manager.current_config.terminal.osc52.clone();
                 let mut any_program_status_changed = false;
@@ -463,7 +506,7 @@ impl ApplicationHandler<AppEvent> for App {
             if let Some(session) = self.sessions.get_mut(&window_id) {
                 session.is_window_focused = focused;
                 if focused {
-                    session.is_occluded = false;
+                    session.clear_occlusion();
                     // Selecting a tab is the user seeing it, so retire its activity dot.
                     session.clear_unseen_output();
                     #[cfg(target_os = "macos")]
@@ -486,14 +529,14 @@ impl ApplicationHandler<AppEvent> for App {
         }
 
         // 3. Handle Terminal Window Session Events
-        let tab_bar_h = self.get_tab_bar_height();
+        let tab_bar_h = self.get_tab_bar_height_for(window_id);
 
         match event {
             WindowEvent::CloseRequested => self.handle_close_requested(event_loop, window_id),
 
             WindowEvent::Occluded(occluded) => {
                 if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.is_occluded = occluded;
+                    session.set_os_occluded(occluded);
                     if !occluded {
                         session.refresh_frame_interval();
                         session.request_redraw();
@@ -532,7 +575,7 @@ impl ApplicationHandler<AppEvent> for App {
                     let had_hover = session.hovered_hyperlink.take().is_some()
                         | session.hovered_url.take().is_some();
                     if had_hover {
-                        session.window.request_redraw();
+                        session.request_redraw();
                     }
                 }
             }
@@ -572,5 +615,37 @@ impl ApplicationHandler<AppEvent> for App {
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
         self.on_exiting();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_fallback_active_session_prefers_latest_surviving_in_order() {
+        let mut sessions = HashMap::new();
+        sessions.insert(1u32, ());
+        sessions.insert(2u32, ());
+        let order = vec![1u32, 2u32, 3u32];
+
+        // Session 3 was removed; fallback picks 2 (latest surviving in order).
+        assert_eq!(resolve_fallback_active_session(&order, &sessions), Some(2));
+
+        // Remove 2 -> falls back to 1.
+        sessions.remove(&2);
+        assert_eq!(resolve_fallback_active_session(&order, &sessions), Some(1));
+
+        // Remove 1 -> None when all sessions gone.
+        sessions.remove(&1);
+        assert_eq!(resolve_fallback_active_session(&order, &sessions), None);
+    }
+
+    #[test]
+    fn compute_tab_bar_height_respects_style_tab_count_and_scale() {
+        assert_eq!(compute_tab_bar_height("never", 3, 2.0), 0.0);
+        assert_eq!(compute_tab_bar_height("always", 1, 2.0), 72.0);
+        assert_eq!(compute_tab_bar_height("auto", 1, 2.0), 0.0);
+        assert_eq!(compute_tab_bar_height("auto", 2, 2.0), 72.0);
     }
 }

@@ -2209,3 +2209,398 @@ fn test_xtrestore_skips_unchanged_modes_and_preserves_cursor_and_2048() {
         "unchanged ?2048h must not emit a duplicate CSI 48 report on XTRESTORE"
     );
 }
+
+#[test]
+fn test_dirty_tracking_covers_alt_screen_cursor_osc_scrollback_resize_and_virtual_placements() {
+    use base64::Engine;
+    use skterm_core::CursorShape;
+    use std::time::{Duration, Instant};
+
+    let mut term = Terminal::new_headless(6, 10, 50);
+    term.feed_bytes(b"hello");
+    term.grid_mut().clear_dirty();
+    assert!(!term.grid().is_dirty());
+
+    // 1. Alt-screen switch marks newly active buffer dirty (including returning to clean primary)
+    term.feed_bytes(b"\x1b[?1049h");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    assert!(!term.grid().is_dirty());
+    term.feed_bytes(b"\x1b[?1049l");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    // ?47h / ?47l without clearing cells must still mark dirty
+    term.feed_bytes(b"\x1b[?47h");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?47l");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    // 2. Cursor visibility (?25), blink (?12), DECSCUSR, OSC 1337 CursorShape, and API set_cursor_shape
+    term.feed_bytes(b"\x1b[?25l");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?25l"); // no-op
+    assert!(!term.grid().is_dirty());
+    term.feed_bytes(b"\x1b[?25h");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    term.feed_bytes(b"\x1b[?12l");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    term.feed_bytes(b"\x1b[5 q");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    term.feed_bytes(b"\x1b]1337;CursorShape=2\x07");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    term.set_cursor_shape(CursorShape::Block);
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+
+    // 3. Non-scrolling cursor movements (CUP, CUD, CUF, CUB, CUU, CNL, CPL, CHA, VPA, CR, TAB, CBT, LF, RI, DECSTBM, DECOM, DECRC)
+    for seq in [
+        &b"\x1b[3;4H"[..],
+        &b"\x1b[1B"[..],
+        &b"\x1b[1C"[..],
+        &b"\x1b[1D"[..],
+        &b"\x1b[1A"[..],
+        &b"\x1b[1E"[..],
+        &b"\x1b[1F"[..],
+        &b"\x1b[6G"[..],
+        &b"\x1b[2d"[..],
+        &b"\r"[..],
+        &b"\t"[..],
+        &b"\x1b[Z"[..],
+        &b"\n"[..],
+        &b"\x1bM"[..],
+    ] {
+        term.grid_mut().clear_dirty();
+        term.feed_bytes(seq);
+        assert!(
+            term.grid().is_dirty(),
+            "cursor movement {:?} must mark grid dirty",
+            String::from_utf8_lossy(seq)
+        );
+    }
+
+    // Save at (row 2, col 4), move away, clear dirty, then DECRC restore must mark dirty
+    term.feed_bytes(b"\x1b[3;5H\x1b7\x1b[1;1H");
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b8");
+    assert!(term.grid().is_dirty());
+
+    // DECSTBM and DECOM move cursor and mark dirty
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[2;5r");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?6h");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?6l");
+    assert!(term.grid().is_dirty());
+
+    // DECSTR soft reset marks dirty
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[!p");
+    assert!(term.grid().is_dirty());
+
+    // 4. Dynamic colors (OSC 4, 10/11/12/17/19, 21, 104, 110..119)
+    for seq in [
+        &b"\x1b]4;1;rgb:ff/00/00\x07"[..],
+        &b"\x1b]104;1\x07"[..],
+        &b"\x1b]10;#112233\x07"[..],
+        &b"\x1b]11;#223344\x07"[..],
+        &b"\x1b]12;#334455\x07"[..],
+        &b"\x1b]17;#445566\x07"[..],
+        &b"\x1b]19;#556677\x07"[..],
+        &b"\x1b]110\x07"[..],
+        &b"\x1b]111\x07"[..],
+        &b"\x1b]112\x07"[..],
+        &b"\x1b]117\x07"[..],
+        &b"\x1b]119\x07"[..],
+        &b"\x1b]21;foreground=#aabbcc;color2=#00ff00\x1b\\"[..],
+        &b"\x1b]21;foreground=;color2=\x1b\\"[..],
+    ] {
+        term.grid_mut().clear_dirty();
+        term.feed_bytes(seq);
+        assert!(
+            term.grid().is_dirty(),
+            "dynamic color sequence {:?} must mark grid dirty",
+            String::from_utf8_lossy(seq)
+        );
+    }
+
+    // 5. OSC 9;4 progress bar + poll_progress_timeout + semantic prompt marks (OSC 133;A/D)
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b]9;4;1;42\x07");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    assert!(term.poll_progress_timeout(Instant::now() + Duration::from_secs(20)));
+    assert!(term.grid().is_dirty());
+
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b]133;A\x07");
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b]133;D;0\x07");
+    assert!(term.grid().is_dirty());
+
+    // Progress clear via OSC 1337;SetMark
+    term.feed_bytes(b"\x1b]9;4;1;75\x07");
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b]1337;SetMark\x07");
+    assert!(term.grid().is_dirty());
+
+    // 6. Scrollback, viewport scroll, resize_height_only, resize_no_reflow, and scrollback clear
+    term.feed_bytes(b"\x1b]133;A\x07$ first\r\n");
+    for i in 0..12 {
+        term.feed_bytes(format!("line {i}\r\n").as_bytes());
+    }
+    term.feed_bytes(b"\x1b]133;A\x07$ ");
+    term.grid_mut().clear_dirty();
+    term.grid_mut().active_mut().scroll_display(3);
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.grid_mut().active_mut().scroll_to_global_row(0);
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.grid_mut().active_mut().scroll_display(-100);
+    assert!(term.grid().is_dirty());
+
+    // Prompt-jump scroll methods mark dirty when scroll_offset changes
+    term.grid_mut().clear_dirty();
+    assert!(term.grid_mut().active_mut().scroll_to_prev_prompt());
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    assert!(term.grid_mut().active_mut().scroll_to_next_prompt());
+    assert!(term.grid().is_dirty());
+
+    // Height-only resize shrinking & growing (pulling clean scrollback rows)
+    term.grid_mut().clear_dirty();
+    term.resize(4, 10).unwrap();
+    assert!(term.grid().is_dirty());
+    term.grid_mut().clear_dirty();
+    term.resize(6, 10).unwrap();
+    assert!(term.grid().is_dirty());
+
+    // Alt-screen resize_no_reflow marks dirty
+    term.feed_bytes(b"\x1b[?1049h");
+    term.grid_mut().clear_dirty();
+    term.resize(5, 10).unwrap();
+    assert!(term.grid().is_dirty());
+    term.feed_bytes(b"\x1b[?1049l");
+
+    // CSI 3 J scrollback clear marks dirty
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[3J");
+    assert!(term.grid().is_dirty());
+
+    // OSC 1337;ClearScrollback marks dirty when scrollback exists
+    for i in 0..10 {
+        term.feed_bytes(format!("more {i}\r\n").as_bytes());
+    }
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b]1337;ClearScrollback\x07");
+    assert!(term.grid().is_dirty());
+
+    // 7. Wide-char wrap spacer marks the wrapped row dirty
+    let mut t_wrap = Terminal::new_headless(4, 5, 10);
+    t_wrap.feed_bytes(b"abcd"); // cursor at row 0, col 4
+    t_wrap.grid_mut().clear_dirty();
+    t_wrap.feed_bytes("中".as_bytes()); // wraps onto row 1, puts WRAP_SPACER at row 0 col 4
+    assert!(t_wrap.grid().active().grid[0].is_dirty);
+    assert!(t_wrap.grid().active().grid[1].is_dirty);
+
+    // 8. Kitty virtual placement deletion marks images_dirty even when active.images is empty
+    let px = base64::engine::general_purpose::STANDARD.encode([255u8, 0, 0, 255]);
+    let mut t_kitty = Terminal::new_headless(6, 20, 10);
+    t_kitty.feed_bytes(
+        format!("\x1b_Ga=T,U=1,i=10,I=7,p=1,f=32,s=1,v=1,c=1,r=1,q=2;{px}\x1b\\").as_bytes(),
+    );
+    t_kitty.feed_bytes(
+        format!("\x1b_Ga=T,U=1,i=11,I=8,p=1,f=32,s=1,v=1,c=1,r=1,q=2;{px}\x1b\\").as_bytes(),
+    );
+    t_kitty.feed_bytes(
+        format!("\x1b_Ga=T,U=1,i=12,p=1,f=32,s=1,v=1,c=1,r=1,q=2;{px}\x1b\\").as_bytes(),
+    );
+    t_kitty.feed_bytes(
+        format!("\x1b_Ga=T,U=1,i=13,p=1,f=32,s=1,v=1,c=1,r=1,q=2;{px}\x1b\\").as_bytes(),
+    );
+    assert!(t_kitty.grid().active().images.is_empty());
+    assert_eq!(t_kitty.grid().virtual_placements.len(), 4);
+
+    // Delete by image_id (d=i)
+    t_kitty.grid_mut().clear_dirty();
+    t_kitty.feed_bytes(b"\x1b_Ga=d,d=i,i=10,q=2;\x1b\\");
+    assert!(t_kitty.grid().is_dirty());
+    assert!(t_kitty.grid().active().images_dirty);
+
+    // Delete by image_number (d=n)
+    t_kitty.grid_mut().clear_dirty();
+    t_kitty.feed_bytes(b"\x1b_Ga=d,d=n,I=8,q=2;\x1b\\");
+    assert!(t_kitty.grid().is_dirty());
+    assert!(t_kitty.grid().active().images_dirty);
+
+    // Delete by ID range (d=r)
+    t_kitty.grid_mut().clear_dirty();
+    t_kitty.feed_bytes(b"\x1b_Ga=d,d=r,x=12,y=12,q=2;\x1b\\");
+    assert!(t_kitty.grid().is_dirty());
+    assert!(t_kitty.grid().active().images_dirty);
+
+    // Delete all + free data (d=A)
+    t_kitty.grid_mut().clear_dirty();
+    t_kitty.feed_bytes(b"\x1b_Ga=d,d=A,q=2;\x1b\\");
+    assert!(t_kitty.grid().is_dirty());
+    assert!(t_kitty.grid().active().images_dirty);
+    assert!(t_kitty.grid().virtual_placements.is_empty());
+}
+
+#[test]
+fn test_synchronized_output_2026_hardening_and_dcs_sync_update() {
+    use std::time::{Duration, Instant};
+
+    let mut term = Terminal::new_headless(12, 40, 20);
+
+    // 1. Nested/repeated ?2026h must NOT slide the 1000ms safety timeout forward
+    term.feed_bytes(b"\x1b[?2026h");
+    let backdated = Instant::now() - Duration::from_millis(500);
+    term.state.synchronized_output_since = Some(backdated);
+    term.feed_bytes(b"\x1b[?2026h");
+    assert_eq!(term.state.synchronized_output_since, Some(backdated));
+    assert!(term.state.is_synchronized_output_active());
+
+    // 2. DECRQM ?2026 is timeout-aware
+    term.feed_bytes(b"\x1b[?2026$p");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?2026;1$y");
+
+    term.state.synchronized_output_since = Some(Instant::now() - Duration::from_millis(1200));
+    assert!(!term.state.is_synchronized_output_active());
+    term.feed_bytes(b"\x1b[?2026$p");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?2026;2$y");
+
+    // Re-entering ?2026h after expiration starts a fresh window
+    term.feed_bytes(b"\x1b[?2026h");
+    assert!(term.state.is_synchronized_output_active());
+    assert!(term.state.synchronized_output_since.unwrap().elapsed() < Duration::from_millis(500));
+
+    // 3. ?2026l marks grid dirty so recovery backstops always flush post-ESU state
+    term.grid_mut().clear_dirty();
+    assert!(!term.grid().is_dirty());
+    term.feed_bytes(b"\x1b[?2026l");
+    assert!(!term.state.synchronized_output);
+    assert!(term.grid().is_dirty());
+
+    // 4. Alt-screen enter/exit clears ?2026 (including redundant alt-screen sequences marking dirty)
+    term.feed_bytes(b"\x1b[?2026h\x1b[?1049h");
+    assert!(!term.state.synchronized_output);
+    assert!(term.state.synchronized_output_since.is_none());
+
+    term.feed_bytes(b"\x1b[?2026h");
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?47h"); // redundant alt-screen enter while already on alt
+    assert!(!term.state.synchronized_output);
+    assert!(term.grid().is_dirty());
+
+    term.feed_bytes(b"\x1b[?2026h\x1b[?1049l");
+    assert!(!term.state.synchronized_output);
+    assert!(term.state.synchronized_output_since.is_none());
+
+    term.feed_bytes(b"\x1b[?2026h");
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1b[?47l"); // redundant alt-screen exit while already on primary
+    assert!(!term.state.synchronized_output);
+    assert!(term.grid().is_dirty());
+
+    // 5. XTSAVE / XTRESTORE exclude mode 2026 (both no-arg and explicit)
+    term.feed_bytes(b"\x1b[?2026h\x1b[?s\x1b[?2026s\x1b[?2026l");
+    assert!(!term.state.saved_dec_modes.contains_key(&2026));
+    term.feed_bytes(b"\x1b[?r\x1b[?2026r");
+    assert!(!term.state.synchronized_output);
+
+    // Even if saved_dec_modes were manually populated with 2026, XTRESTORE must ignore it
+    term.state.saved_dec_modes.insert(2026, true);
+    term.feed_bytes(b"\x1b[?r\x1b[?2026r");
+    assert!(!term.state.synchronized_output);
+
+    // 6. Legacy DCS = 1 s ST / DCS = 2 s ST synchronized update
+    term.feed_bytes(b"\x1bP=1s\x1b\\");
+    assert!(term.state.synchronized_output);
+    assert!(term.state.is_synchronized_output_active());
+
+    // Repeated DCS = 1 s must also not slide timeout
+    let earlier = Instant::now() - Duration::from_millis(400);
+    term.state.synchronized_output_since = Some(earlier);
+    term.feed_bytes(b"\x1bP=1s\x1b\\");
+    assert_eq!(term.state.synchronized_output_since, Some(earlier));
+
+    // DCS = 2 s ends sync output and marks dirty
+    term.grid_mut().clear_dirty();
+    term.feed_bytes(b"\x1bP=2s\x1b\\");
+    assert!(!term.state.synchronized_output);
+    assert!(term.grid().is_dirty());
+
+    // Malformed payload-bearing or subparameter DCS = 1 s is ignored
+    term.feed_bytes(b"\x1bP=1spayload\x1b\\");
+    assert!(!term.state.synchronized_output);
+    term.feed_bytes(b"\x1bP=1:9s\x1b\\");
+    assert!(!term.state.synchronized_output);
+}
+
+#[test]
+fn test_ghostty_parity_queries_da3_private_dsr_xtqmodkeys_xtsmgraphics() {
+    let mut term = Terminal::new_headless(24, 80, 20);
+    term.resize_with_cell_size(24, 80, 10.0, 20.0).unwrap();
+
+    // 1. DA3: CSI = c / CSI = 0 c -> DCS ! | 00000000 ST
+    term.feed_bytes(b"\x1b[=c");
+    assert_eq!(term.take_pending_responses(), b"\x1bP!|00000000\x1b\\");
+    term.feed_bytes(b"\x1b[=0c");
+    assert_eq!(term.take_pending_responses(), b"\x1bP!|00000000\x1b\\");
+    term.feed_bytes(b"\x1b[=1c");
+    assert!(term.take_pending_responses().is_empty());
+
+    // 2. DEC Private DSR: CSI ? 5 n -> CSI ? 0 n
+    term.feed_bytes(b"\x1b[?5n");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?0n");
+
+    // 3. XTQMODKEYS: CSI ? 4 m -> CSI > 4 ; Pv m
+    term.feed_bytes(b"\x1b[?4m");
+    assert_eq!(term.take_pending_responses(), b"\x1b[>4;0m");
+    term.feed_bytes(b"\x1b[>4;2m\x1b[?4m");
+    assert_eq!(term.take_pending_responses(), b"\x1b[>4;2m");
+    // Alt screen resets modifyOtherKeys to 0, leaving alt screen restores primary value 2
+    term.feed_bytes(b"\x1b[?1049h\x1b[?4m");
+    assert_eq!(term.take_pending_responses(), b"\x1b[>4;0m");
+    term.feed_bytes(b"\x1b[?1049l\x1b[?4m");
+    assert_eq!(term.take_pending_responses(), b"\x1b[>4;2m");
+
+    // 4. XTSMGRAPHICS: CSI ? Pi ; Pa ; Pv S
+    term.feed_bytes(b"\x1b[?1;1;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?1;0;256S");
+    term.feed_bytes(b"\x1b[?1;2;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?1;0;256S");
+    term.feed_bytes(b"\x1b[?1;3;256S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?1;0;256S");
+    term.feed_bytes(b"\x1b[?1;4;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?1;0;256S");
+    term.feed_bytes(b"\x1b[?1;9;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?1;2;0S");
+
+    // Sixel geometry: 80*10 x 24*20 = 800 x 480
+    term.feed_bytes(b"\x1b[?2;1;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?2;0;800;480S");
+    term.feed_bytes(b"\x1b[?2;3;640;480S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?2;3;0S");
+
+    // Unsupported item (e.g. ReGIS Pi=3) -> status 1
+    term.feed_bytes(b"\x1b[?3;1;0S");
+    assert_eq!(term.take_pending_responses(), b"\x1b[?3;1;0S");
+}
