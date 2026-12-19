@@ -8,7 +8,7 @@
 //!   `{osc_title_or_program} — {full_cwd}`, or `{full_cwd}` when idle, without a
 //!   redundant `"skTerm — "` prefix.
 
-use crate::layout::ProcessTreeCache;
+use crate::agent_discovery::ProcessTreeCache;
 
 /// Shell names that are not worth naming in a tab or window title.
 const SHELL_NAMES: &[&str] = &[

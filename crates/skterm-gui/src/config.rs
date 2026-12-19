@@ -1,6 +1,5 @@
 //! Configuration file parsing (TOML), theme presets, default template generation, and filesystem hot-reload.
 
-use crossbeam_channel::{unbounded, Receiver, Sender};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -9,7 +8,6 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
 use tracing::{error, info, warn};
 
 /// Root Configuration
@@ -651,21 +649,42 @@ fn backup_unreadable_config(path: &Path) -> PathBuf {
     }
 }
 
+/// Keep at most one pending snapshot. File saves can emit several events;
+/// a time-based leading-edge throttle can drop the final edit of a burst.
+#[derive(Default)]
+struct PendingReload {
+    candidate: Mutex<Option<Config>>,
+    wakeup: OnceLock<ConfigWakeup>,
+}
+
+impl PendingReload {
+    fn publish(&self, config: Config) {
+        let previous = self
+            .candidate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .replace(config);
+        // Release the lock before waking winit. One event is sufficient until
+        // the GUI takes the latest snapshot.
+        if previous.is_none() {
+            if let Some(cb) = self.wakeup.get() {
+                cb();
+            }
+        }
+    }
+}
+
 /// Hot-reloading configuration manager
 pub struct ConfigManager {
     pub current_config: Config,
     pub path: PathBuf,
-    rx: Receiver<Config>,
-    /// Installed once the winit event-loop proxy exists (i.e. after construction),
-    /// hence the `OnceLock` indirection shared with the watcher closure.
-    wakeup: Arc<OnceLock<ConfigWakeup>>,
+    pending: Arc<PendingReload>,
     _watcher: Option<RecommendedWatcher>,
 }
 
 impl ConfigManager {
     pub fn load_or_create() -> Self {
         let path = default_config_path();
-        let (tx, rx) = unbounded();
 
         let config = if path.exists() {
             match fs::read_to_string(&path) {
@@ -704,15 +723,13 @@ impl ConfigManager {
             default_cfg
         };
 
-        let watch_path = path.clone();
-        let wakeup: Arc<OnceLock<ConfigWakeup>> = Arc::new(OnceLock::new());
-        let watcher = setup_watcher(watch_path, tx, Arc::clone(&wakeup));
+        let pending = Arc::new(PendingReload::default());
+        let watcher = setup_watcher(path.clone(), Arc::clone(&pending));
 
         Self {
             current_config: config,
             path,
-            rx,
-            wakeup,
+            pending,
             _watcher: watcher,
         }
     }
@@ -720,25 +737,20 @@ impl ConfigManager {
     /// Install the event-loop wakeup used by the watcher thread. Only the first
     /// call takes effect.
     pub fn set_wakeup(&self, cb: ConfigWakeup) {
-        let _ = self.wakeup.set(cb);
+        let _ = self.pending.wakeup.set(cb);
     }
 
-    pub fn check_reload(&mut self) -> Option<&Config> {
-        let mut updated = false;
-        while let Ok(new_cfg) = self.rx.try_recv() {
-            // Ignore no-op reloads. Besides saving a full re-apply (fonts, themes, pane
-            // resizes), this is what stops our own auto-save from bouncing back through
-            // the watcher as a "change".
-            if new_cfg != self.current_config {
-                self.current_config = new_cfg;
-                updated = true;
-            }
-        }
-        if updated {
-            Some(&self.current_config)
-        } else {
-            None
-        }
+    /// Drain the watcher without overwriting the last applied configuration.
+    /// The app needs that snapshot to decide which resources to rebuild. Only
+    /// the final candidate matters, including a revert or our own autosave.
+    pub fn check_reload(&self) -> Option<Config> {
+        let latest = self
+            .pending
+            .candidate
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        latest.filter(|cfg| cfg != &self.current_config)
     }
 
     /// Open configuration file in default text editor
@@ -764,17 +776,8 @@ impl ConfigManager {
     }
 }
 
-fn setup_watcher(
-    path: PathBuf,
-    tx: Sender<Config>,
-    wakeup: Arc<OnceLock<ConfigWakeup>>,
-) -> Option<RecommendedWatcher> {
+fn setup_watcher(path: PathBuf, pending: Arc<PendingReload>) -> Option<RecommendedWatcher> {
     let watch_target = path.clone();
-    // Editors emit several events per save (and atomic "write temp + rename" saves show
-    // up as Create rather than Modify), so we accept both kinds and collapse bursts.
-    const DEBOUNCE: Duration = Duration::from_millis(150);
-    let mut last_emit: Option<Instant> = None;
-
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         if let Ok(event) = res {
             if !(event.kind.is_modify() || event.kind.is_create()) {
@@ -784,22 +787,9 @@ fn setup_watcher(
             if !event.paths.iter().any(|p| p == &watch_target) {
                 return;
             }
-            let now = Instant::now();
-            if let Some(prev) = last_emit {
-                if now.duration_since(prev) < DEBOUNCE {
-                    return;
-                }
-            }
             if let Ok(content) = fs::read_to_string(&watch_target) {
                 if let Ok(new_config) = toml::from_str::<Config>(&content) {
-                    info!("Config hot-reloaded successfully from {:?}", watch_target);
-                    last_emit = Some(now);
-                    let _ = tx.send(new_config);
-                    // The event loop may be parked in `ControlFlow::Wait`; nudge it
-                    // so the reload is applied now rather than on the next input.
-                    if let Some(cb) = wakeup.get() {
-                        cb();
-                    }
+                    pending.publish(new_config);
                 }
             }
         }
@@ -1103,5 +1093,51 @@ blink_interval_ms = 500
 # "ctrl+shift+d" = "split_vertical"
 # "ctrl+shift+e" = "split_horizontal"
 "##
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn in_memory_manager() -> ConfigManager {
+        ConfigManager {
+            current_config: Config::default(),
+            path: PathBuf::new(),
+            pending: Arc::new(PendingReload::default()),
+            _watcher: None,
+        }
+    }
+
+    #[test]
+    fn reload_keeps_old_values_until_the_app_applies_changes() {
+        let manager = in_memory_manager();
+        let previous = manager.current_config.clone();
+        let mut disk = previous.clone();
+        disk.font.size += 2.0;
+        disk.window.decorations = "none".into();
+        manager.pending.publish(disk.clone());
+        assert_eq!(manager.check_reload(), Some(disk));
+        assert_eq!(manager.current_config, previous);
+    }
+
+    #[test]
+    fn reload_uses_only_the_latest_candidate_even_if_it_is_a_revert() {
+        let manager = in_memory_manager();
+        let mut changed = manager.current_config.clone();
+        changed.font.size += 1.0;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&wakes);
+        manager.set_wakeup(Arc::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        }));
+        manager.pending.publish(changed.clone());
+        manager.pending.publish(manager.current_config.clone());
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert!(manager.check_reload().is_none());
+        manager.pending.publish(changed.clone());
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(manager.check_reload(), Some(changed));
     }
 }

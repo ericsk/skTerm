@@ -2,6 +2,7 @@
 
 #[cfg(target_os = "macos")]
 use super::macos::get_nswindow;
+use super::workspace::CloseTarget;
 use super::App;
 use crate::input::{
     check_tab_switch, normalize_shortcut_char, KeyModifierFlags, KITTY_FLAG_REPORT_EVENTS,
@@ -46,34 +47,13 @@ impl App {
                         session.update_ime_position(tab_bar_h, &self.ime_preedit);
                         session.request_redraw();
                     } else {
-                        let mut pty_updated = false;
-                        let mut status_changed = false;
-                        let mut need_immediate_redraw = had_preedit;
-                        if let Some(tab) = session.workspace.active_tab_mut() {
-                            if let Some(term) = tab.active_terminal_mut() {
-                                let was_scrolled = term.grid().active().scroll_offset != 0;
-                                term.grid_mut().active_mut().scroll_offset = 0;
-                                let _ = term.write_to_pty(text.as_bytes());
-                                std::thread::yield_now();
-                                pty_updated = term.poll_pty();
-                                status_changed = term.take_program_status_dirty();
-                                need_immediate_redraw = had_preedit || was_scrolled;
-                            }
-                        }
-                        if pty_updated {
-                            let osc52_policy = &self.config_manager.current_config.terminal.osc52;
-                            session.flush_osc52_clipboard(self.clipboard.as_ref(), osc52_policy);
-                        }
-                        if status_changed {
-                            session.last_tab_label_refresh = None;
-                        }
-                        let recovered_occlusion = session.recover_exhausted_occlusion_on_input();
+                        let status_changed = session.send_input(
+                            text.as_bytes(),
+                            had_preedit,
+                            self.clipboard.as_ref(),
+                            &self.config_manager.current_config.terminal.osc52,
+                        );
                         session.update_ime_position(tab_bar_h, &self.ime_preedit);
-                        if need_immediate_redraw || recovered_occlusion {
-                            session.request_redraw();
-                        } else if pty_updated || status_changed {
-                            session.request_output_redraw();
-                        }
                         if status_changed && self.sidebar_open {
                             self.refresh_agent_cache();
                         }
@@ -242,15 +222,16 @@ impl App {
                                     ]
                                 };
                             }
-                            target_session.sync_all_pane_sizes(tab_bar_h);
-                            target_session.request_redraw();
+                            target_session.finish_workspace_change(
+                                &self.config_manager.current_config.window.tab_bar_style,
+                            );
                         }
                         return;
                     }
                 }
             }
 
-            if let Some(session) = self.sessions.get_mut(&window_id) {
+            if let Some(session) = self.sessions.get(&window_id) {
                 let final_idx = if target_idx < session.workspace.tabs.len() {
                     Some(target_idx)
                 } else if digit == 9 && !session.workspace.tabs.is_empty() {
@@ -260,9 +241,7 @@ impl App {
                 };
 
                 if let Some(idx) = final_idx {
-                    session.workspace.select_tab(idx);
-                    session.sync_all_pane_sizes(tab_bar_h);
-                    session.request_redraw();
+                    self.navigate(window_id, |ws| ws.select_tab(idx));
                 }
             }
             return;
@@ -276,14 +255,10 @@ impl App {
             && !self.modifiers.alt_key()
         {
             self.last_consumed_shortcut_key = Some(event.physical_key);
-            if let Some(session) = self.sessions.get_mut(&window_id) {
-                if self.modifiers.shift_key() {
-                    session.workspace.prev_tab();
-                } else {
-                    session.workspace.next_tab();
-                }
-                session.sync_all_pane_sizes(tab_bar_h);
-                session.request_redraw();
+            if self.modifiers.shift_key() {
+                self.navigate(window_id, crate::layout::Workspace::prev_tab);
+            } else {
+                self.navigate(window_id, crate::layout::Workspace::next_tab);
             }
             return;
         }
@@ -353,17 +328,7 @@ impl App {
             if let Some(ch) = normalize_shortcut_char(&event.logical_key, event.physical_key) {
                 if ch == "[" || ch == "]" {
                     self.last_consumed_shortcut_key = Some(event.physical_key);
-                    if let Some(session) = self.sessions.get_mut(&window_id) {
-                        if let Some(tab) = session.workspace.active_tab_mut() {
-                            if ch == "[" {
-                                tab.focus_prev();
-                            } else {
-                                tab.focus_next();
-                            }
-                        }
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(window_id, |ws| ws.cycle_pane(ch == "["));
                     return;
                 }
             }
@@ -573,20 +538,7 @@ impl App {
                         return;
                     }
                     "t" => {
-                        let pty_opts = self.build_pty_options();
-                        let scrollback =
-                            self.config_manager.current_config.terminal.scrollback_lines;
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            let _ = session
-                                .workspace
-                                .new_tab_with_options(24, 80, scrollback, pty_opts);
-                            session.last_tab_label_refresh = None;
-                        }
-                        let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.request_redraw();
-                        }
+                        self.open_tab(window_id, self.pty_options_for(Some(window_id)));
                         return;
                     }
                     "n" => {
@@ -598,24 +550,7 @@ impl App {
                             self.handle_close_requested(event_loop, window_id);
                             return;
                         }
-                        // Close Pane or Window Session
-                        let all_panes_closed =
-                            if let Some(session) = self.sessions.get_mut(&window_id) {
-                                let closed = session.workspace.close_active_pane();
-                                session.last_tab_label_refresh = None;
-                                closed
-                            } else {
-                                false
-                            };
-                        if all_panes_closed {
-                            self.handle_close_requested(event_loop, window_id);
-                        } else {
-                            let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                            if let Some(session) = self.sessions.get_mut(&window_id) {
-                                session.sync_all_pane_sizes(new_tab_bar_h);
-                                session.request_redraw();
-                            }
-                        }
+                        self.close_workspace_item(event_loop, window_id, CloseTarget::ActivePane);
                         return;
                     }
                     "d" => {
@@ -626,64 +561,36 @@ impl App {
                         } else {
                             SplitDirection::Horizontal
                         };
-                        let pty_opts = self.build_pty_options();
-                        let scrollback =
-                            self.config_manager.current_config.terminal.scrollback_lines;
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            let _ = session
-                                .workspace
-                                .split_active_pane(dir, 24, 80, scrollback, pty_opts);
-                            session.sync_all_pane_sizes(tab_bar_h);
-                            session.request_redraw();
-                        }
+                        self.split_pane(window_id, dir, None);
                         return;
                     }
                     // Ctrl+Shift+H stands in for macOS' Cmd+Shift+D, which cannot
                     // be expressed here because the Ctrl+Shift prefix consumes Shift.
                     #[cfg(not(target_os = "macos"))]
                     "h" => {
-                        let pty_opts = self.build_pty_options();
-                        let scrollback =
-                            self.config_manager.current_config.terminal.scrollback_lines;
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            let _ = session.workspace.split_active_pane(
-                                SplitDirection::Vertical,
-                                24,
-                                80,
-                                scrollback,
-                                pty_opts,
-                            );
-                            session.sync_all_pane_sizes(tab_bar_h);
-                            session.request_redraw();
-                        }
+                        self.split_pane(window_id, SplitDirection::Vertical, None);
                         return;
                     }
-                    "[" => {
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            if self.modifiers.alt_key() {
-                                session.workspace.move_tab_left();
+                    "[" | "]" => {
+                        let previous = lower == "[";
+                        let reorder = self.modifiers.alt_key();
+                        self.navigate(window_id, |ws| {
+                            if reorder {
+                                if previous {
+                                    ws.move_tab_left();
+                                } else {
+                                    ws.move_tab_right();
+                                }
                             } else if is_shift {
-                                session.workspace.prev_tab();
-                            } else if let Some(tab) = session.workspace.active_tab_mut() {
-                                tab.focus_prev();
+                                if previous {
+                                    ws.prev_tab();
+                                } else {
+                                    ws.next_tab();
+                                }
+                            } else {
+                                ws.cycle_pane(previous);
                             }
-                            session.sync_all_pane_sizes(tab_bar_h);
-                            session.request_redraw();
-                        }
-                        return;
-                    }
-                    "]" => {
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            if self.modifiers.alt_key() {
-                                session.workspace.move_tab_right();
-                            } else if is_shift {
-                                session.workspace.next_tab();
-                            } else if let Some(tab) = session.workspace.active_tab_mut() {
-                                tab.focus_next();
-                            }
-                            session.sync_all_pane_sizes(tab_bar_h);
-                            session.request_redraw();
-                        }
+                        });
                         return;
                     }
                     "c" => {
@@ -1056,45 +963,34 @@ impl App {
         // Send Normal Key to PTY
         let key_mods =
             KeyModifierFlags::from_modifiers_state(self.modifiers, self.caps_lock, self.num_lock);
-        let mut status_changed = false;
-        if let Some(session) = self.sessions.get_mut(&window_id) {
-            let mut pty_updated = false;
-            let mut was_scrolled = false;
-            if let Some(tab) = session.workspace.active_tab_mut() {
-                if let Some(term) = tab.active_terminal_mut() {
-                    let app_cursor = term.state.application_cursor_keys;
-                    let kitty_flags = term.state.kitty_keyboard_flags();
-                    let modify_other_keys = term.state.modify_other_keys;
-                    if let Some(bytes) = crate::input::encode_key_event_with_full_modes(
-                        event,
-                        key_mods,
-                        app_cursor,
-                        kitty_flags,
-                        modify_other_keys,
-                    ) {
-                        was_scrolled = term.grid().active().scroll_offset != 0;
-                        term.grid_mut().active_mut().scroll_offset = 0;
-                        let _ = term.write_to_pty(&bytes);
-                        std::thread::yield_now();
-                        pty_updated = term.poll_pty();
-                        status_changed = term.take_program_status_dirty();
-                    }
-                }
-            }
-            if pty_updated {
-                let osc52_policy = &self.config_manager.current_config.terminal.osc52;
-                session.flush_osc52_clipboard(self.clipboard.as_ref(), osc52_policy);
-            }
-            if status_changed {
-                session.last_tab_label_refresh = None;
-            }
-            let recovered_occlusion = session.recover_exhausted_occlusion_on_input();
-            if was_scrolled || recovered_occlusion {
+        let Some(session) = self.sessions.get_mut(&window_id) else {
+            return;
+        };
+        let Some(term) = session
+            .workspace
+            .active_tab()
+            .and_then(|tab| tab.active_terminal())
+        else {
+            return;
+        };
+        let Some(bytes) = crate::input::encode_key_event_with_full_modes(
+            event,
+            key_mods,
+            term.state.application_cursor_keys,
+            term.state.kitty_keyboard_flags(),
+            term.state.modify_other_keys,
+        ) else {
+            if session.recover_exhausted_occlusion_on_input() {
                 session.request_redraw();
-            } else if pty_updated || status_changed {
-                session.request_output_redraw();
             }
-        }
+            return;
+        };
+        let status_changed = session.send_input(
+            &bytes,
+            false,
+            self.clipboard.as_ref(),
+            &self.config_manager.current_config.terminal.osc52,
+        );
         if status_changed && self.sidebar_open {
             self.refresh_agent_cache();
         }

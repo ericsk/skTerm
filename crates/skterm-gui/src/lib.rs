@@ -1,5 +1,6 @@
 //! `skterm-gui`: Application window loop, input handling, config, tabs, and split panes multiplexer.
 
+pub mod agent_discovery;
 pub mod app;
 pub mod config;
 pub mod egui_fonts;

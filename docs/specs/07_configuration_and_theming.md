@@ -2,9 +2,7 @@
 
 ## 1. 設定檔格式與路徑 (TOML)
 - **路徑**：
-  - macOS: `~/Library/Application Support/skTerm/config.toml` 或 `~/.config/skterm/config.toml`
-  - Linux: `~/.config/skterm/config.toml`
-  - Windows: `%APPDATA%\skTerm\config.toml`
+  - 依序使用 `$HOME/.config/skterm/config.toml`、`%APPDATA%\skTerm\config.toml`；兩者均未設定才使用目前目錄。
 
 ### 設定項範例 (`config.toml`)
 ```toml
@@ -61,13 +59,14 @@ blink_interval_ms = 500
 
 ## 3. 視窗尺寸自動記住與原子化存檔 (Debounced Geometry Auto-Save & Atomic Write)
 - 使用者拖拉視窗改變大小 (`WindowEvent::Resized`) 時，系統即時重新計算行列數 (`columns` × `rows`)。
-- 拖拉停止後 400ms 或視窗關閉時，在背景執行緒自動存入 `config.toml`。
+- 本機變更停止 400ms 後安排背景寫入。應用程式結束時若仍有待存變更，則同步寫入。
 - **原子化檔案寫入 (Atomic File Persistence)**：
-  - 所有設定檔寫入均先寫入同目錄下的唯一暫存檔（`config.toml.tmp.<pid>.<counter>`）並執行 `sync_all()`，再透過作業系統原子級 `std::fs::rename` 覆蓋 `config.toml`。
+  - 所有設定檔寫入均先寫入同目錄下的唯一暫存檔（`config.toml.tmp.<pid>`，同一程序以鎖序列化寫入）並執行 `sync_all()`，再透過作業系統原子級 `std::fs::rename` 覆蓋 `config.toml`。
   - 徹底杜絕多執行緒並發存檔（如視窗縮放防抖與偏好設定同時存檔）或熱重載讀取時讀到截斷的半成品檔案而損毀設定。
 
 ---
 
-## 4. 熱重載 (Hot Reload) 與零延遲即時同步 (Zero-Latency Live Sync)
-- 透過 `notify` crate 背景監聽設定檔變更。
-- **回聲事件過濾 (Echo Hot-Reload Filter)**：自動存檔時比對設定快照 (`old_cfg != *reloaded_cfg`) 與字型變更 (`font_changed`)，避免切換主題時誤觸發 WGPU Shader 與字形快取重建，維持 60 FPS 流暢切換。
+## 4. 熱重載與偏好設定
+- `notify` 在背景解析檔案。事件迴圈取用前只保留最後一份有效候選值；與目前設定相同時忽略。`check_reload` 不會提前覆蓋舊值。
+- `apply_config_live` 先計算 `ConfigDiff`，再套用到各視窗並更新已套用的快照。只有 `Preferences` 來源排程寫回；`Disk` 來源更新開啟中的表單，並取消尚未送出的舊寫入。純色彩變更不重建字型。
+- `PreferencesForm` 負責表單與設定互轉，未編輯的 Shell 引數保持原始分組。靜態偏好設定文字由 `i18n::preferences` 的固定鍵查表，不依賴中英文案。

@@ -135,6 +135,7 @@ impl App {
                             && !self.ime_preedit.is_empty();
 
                         render_panes.push(PaneRenderItem {
+                            pane_id: *id,
                             grid: t.grid(),
                             rect_x: rect.x,
                             rect_y: rect.y,
@@ -257,6 +258,9 @@ impl App {
                     if let Some(active_tab) = session.workspace.active_tab_mut() {
                         for (id, _) in &pane_rects {
                             if let Some(t) = active_tab.root.find_terminal_mut(*id) {
+                                if let Some(timing) = session.pty_timing.as_deref_mut() {
+                                    timing.presented(*id, t.last_output_time, Instant::now());
+                                }
                                 t.grid_mut().clear_dirty();
                             }
                         }

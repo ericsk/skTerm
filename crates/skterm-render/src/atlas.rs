@@ -3089,51 +3089,27 @@ mod tests {
         // 2. End-to-end GlyphAtlas::get_or_insert_grapheme check when a headless wgpu adapter exists:
         // `\u{231A}\u{FE0E}` with `target_cells = 1` MUST stay monochrome (`is_color == false`) and
         // fit within 1 cell instead of re-entering the 2-cell color emoji path.
-        fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
-            let waker = std::task::Waker::noop();
-            let mut cx = std::task::Context::from_waker(waker);
-            let mut fut = std::pin::pin!(fut);
-            loop {
-                match fut.as_mut().poll(&mut cx) {
-                    std::task::Poll::Ready(v) => return v,
-                    std::task::Poll::Pending => std::thread::yield_now(),
-                }
-            }
-        }
-
-        let instance = wgpu::Instance::default();
-        if let Ok(adapter) =
-            block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-                ..Default::default()
-            }))
-        {
-            if let Ok((device, queue)) =
-                block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            {
-                let mut atlas = GlyphAtlas::new(&device, &queue, 28.0, None).expect("atlas");
-                let info = atlas
-                    .get_or_insert_grapheme(&queue, "\u{231A}\u{FE0E}", false, false, 1)
-                    .expect("VS15 watch grapheme should rasterize");
-                assert!(
-                    !info.is_color,
-                    "VS15 text presentation `\\u{{231A}}\\u{{FE0E}}` must stay monochrome, not RGBA color emoji"
-                );
-                assert!(
-                    info.size[0] <= atlas.cell_width + 1.0,
-                    "VS15 glyph width {} must fit within 1 cell ({})",
-                    info.size[0],
-                    atlas.cell_width
-                );
-                assert!(
-                    info.advance <= atlas.cell_width + 0.5,
-                    "VS15 glyph advance {} must fit within 1 cell ({})",
-                    info.advance,
-                    atlas.cell_width
-                );
-            }
+        if let Some((device, queue)) = crate::headless_device() {
+            let mut atlas = GlyphAtlas::new(&device, &queue, 28.0, None).expect("atlas");
+            let info = atlas
+                .get_or_insert_grapheme(&queue, "\u{231A}\u{FE0E}", false, false, 1)
+                .expect("VS15 watch grapheme should rasterize");
+            assert!(
+                !info.is_color,
+                "VS15 text presentation `\\u{{231A}}\\u{{FE0E}}` must stay monochrome, not RGBA color emoji"
+            );
+            assert!(
+                info.size[0] <= atlas.cell_width + 1.0,
+                "VS15 glyph width {} must fit within 1 cell ({})",
+                info.size[0],
+                atlas.cell_width
+            );
+            assert!(
+                info.advance <= atlas.cell_width + 0.5,
+                "VS15 glyph advance {} must fit within 1 cell ({})",
+                info.advance,
+                atlas.cell_width
+            );
         }
     }
 }

@@ -11,11 +11,13 @@ mod input_mouse;
 mod macos;
 mod menu;
 mod pacer;
+mod pty_timing;
 mod render;
 mod session;
 mod theme;
 mod tick;
 mod window;
+mod workspace;
 
 pub use agents::{AgentList, AgentRow};
 pub use events::{AppEvent, NativeMenuAction};
@@ -101,11 +103,8 @@ pub struct App {
     /// Physical key consumed by an application shortcut on press, so its matching
     /// `ElementState::Released` event does not leak a KKP `:3u` release into the PTY.
     pub last_consumed_shortcut_key: Option<PhysicalKey>,
-    /// Set whenever `current_config` differs from what is on disk. Both window
-    /// geometry changes and live preference edits funnel through here so there is
-    /// only ever one writer, debounced by `last_config_change`.
-    pub pending_config_save: bool,
-    pub last_config_change: Option<Instant>,
+    /// Last local edit awaiting a debounced save. Disk reloads never schedule a write.
+    pub pending_config_save: Option<Instant>,
     pub editing_agent_pane: Option<AgentRow>,
     pub editing_agent_text: String,
     pub editing_agent_cursor: usize,
@@ -173,8 +172,7 @@ impl App {
             caps_lock: false,
             num_lock: false,
             last_consumed_shortcut_key: None,
-            pending_config_save: false,
-            last_config_change: None,
+            pending_config_save: None,
             editing_agent_pane: None,
             editing_agent_text: String::new(),
             editing_agent_cursor: 0,
@@ -239,6 +237,10 @@ impl App {
     }
 
     pub fn build_pty_options(&self) -> PtySpawnOptions {
+        self.pty_options_for(self.active_session_id)
+    }
+
+    fn pty_options_for(&self, window: Option<WindowId>) -> PtySpawnOptions {
         let term_cfg = &self.config_manager.current_config.terminal;
         let (shell, args) = if let Some(s) = &term_cfg.shell {
             (Some(s.program.clone()), s.args.clone())
@@ -250,8 +252,7 @@ impl App {
             (None, default_args)
         };
 
-        let inherited_cwd = self
-            .active_session_id
+        let inherited_cwd = window
             .and_then(|wid| self.sessions.get(&wid))
             .and_then(|s| s.workspace.active_tab())
             .and_then(|t| t.active_terminal())
@@ -357,30 +358,14 @@ impl ApplicationHandler<AppEvent> for App {
                 // paired with `SeqCst` swap in the PTY reader wakeup callback).
                 self.pty_wakeup_pending.store(false, Ordering::SeqCst);
                 let active_session = self.active_session_id;
-                let osc52_policy = self.config_manager.current_config.terminal.osc52.clone();
+                let osc52_policy = &self.config_manager.current_config.terminal.osc52;
                 let mut any_program_status_changed = false;
                 for (id, session) in self.sessions.iter_mut() {
-                    let outcome = session.workspace.poll_all_ptys();
-                    if outcome.any_output {
-                        session.flush_osc52_clipboard(self.clipboard.as_ref(), &osc52_policy);
-                    }
-                    if outcome.any_output && active_session != Some(*id) {
-                        session.mark_unseen_output();
-                    }
-                    if outcome.program_status_changed {
-                        session.last_tab_label_refresh = None;
-                        any_program_status_changed = true;
-                    }
-                    // Only repaint if something visible changed. Output in a
-                    // background tab updates that tab's buffer and activity dot
-                    // without touching what is currently on screen.
-                    //
-                    // Paced rather than immediate: this arm fires every few
-                    // milliseconds under load. `about_to_wait` runs straight after
-                    // `user_event` and arms the deadline for anything held back.
-                    if outcome.needs_redraw() {
-                        session.request_output_redraw();
-                    }
+                    any_program_status_changed |= session.poll_output(
+                        active_session == Some(*id),
+                        self.clipboard.as_ref(),
+                        osc52_policy,
+                    );
                     let _ = session.flush_paced_redraw();
                 }
                 if any_program_status_changed && self.sidebar_open {
@@ -388,7 +373,7 @@ impl ApplicationHandler<AppEvent> for App {
                 }
             }
             // Nothing to do here: waking the loop is the whole point, and
-            // `about_to_wait` drains the config channel right after this returns.
+            // `about_to_wait` takes the latest snapshot right after this returns.
             AppEvent::ConfigChanged => {}
             AppEvent::MenuAction(action) => {
                 self.execute_native_menu_action(event_loop, action);
@@ -465,7 +450,7 @@ impl ApplicationHandler<AppEvent> for App {
                         let should_close = pref.should_close;
                         if let Some(new_cfg) = maybe_new_cfg {
                             // Originates from the user editing the prefs UI -> persist.
-                            self.apply_config_live(&new_cfg, true);
+                            self.apply_config_live(new_cfg, theme::ConfigSource::Preferences);
                         }
                         if should_close {
                             info!(

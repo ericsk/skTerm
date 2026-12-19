@@ -30,10 +30,10 @@ impl App {
         }
 
         // 1. Hot Reload Configuration
-        if let Some(reloaded_cfg) = self.config_manager.check_reload().cloned() {
+        if let Some(reloaded_cfg) = self.config_manager.check_reload() {
             info!("Config file modified on disk, applying live changes to all sessions...");
             // Came from disk -- do NOT write it back, or we retrigger the watcher.
-            self.apply_config_live(&reloaded_cfg, false);
+            self.apply_config_live(reloaded_cfg, super::theme::ConfigSource::Disk);
         }
 
         // 1.5 Scan AI agents periodically (every 1.5s) to avoid scanning during
@@ -91,7 +91,7 @@ impl App {
             .shell
             .as_ref()
             .map(|s| s.program.as_str());
-        let osc52_policy = self.config_manager.current_config.terminal.osc52.clone();
+        let osc52_policy = &self.config_manager.current_config.terminal.osc52;
 
         let mut any_program_status_changed = false;
 
@@ -102,30 +102,14 @@ impl App {
                     dead_sessions.push(*id);
                     continue;
                 }
-                let session_tab_bar_h = super::compute_tab_bar_height(
-                    tab_bar_style.as_str(),
-                    session.workspace.tabs.len(),
-                    session.renderer.scale_factor,
-                );
-                session.sync_all_pane_sizes(session_tab_bar_h);
-                session.request_redraw();
+                session.finish_workspace_change(&tab_bar_style);
             }
 
-            let outcome = session.workspace.poll_all_ptys();
-            if outcome.any_output {
-                session.flush_osc52_clipboard(self.clipboard.as_ref(), &osc52_policy);
-            }
-            if outcome.any_output && active_session != Some(*id) {
-                session.mark_unseen_output();
-            }
-            if outcome.program_status_changed {
-                session.last_tab_label_refresh = None;
-                any_program_status_changed = true;
-            }
-            if outcome.needs_redraw() {
-                session.request_output_redraw();
-            }
-
+            any_program_status_changed |= session.poll_output(
+                active_session == Some(*id),
+                self.clipboard.as_ref(),
+                osc52_policy,
+            );
             // Release any bounded transient-occlusion retry that has come due, or
             // arm the event loop for its upcoming deadline.
             if let Some(due) = session.poll_occlusion_retry(now) {
@@ -278,27 +262,24 @@ impl App {
 
         // 3. Debounced config auto-save. This is the only place that writes
         // config.toml while running, which is what keeps the file consistent.
-        if self.pending_config_save {
-            if let Some(last) = self.last_config_change {
-                let deadline = last + CONFIG_SAVE_DEBOUNCE;
-                if now >= deadline {
-                    self.pending_config_save = false;
-                    match toml::to_string_pretty(&self.config_manager.current_config) {
-                        Ok(toml_str) => {
-                            let path = self.config_manager.path.clone();
-                            std::thread::spawn(move || {
-                                if let Err(e) =
-                                    crate::config::write_config_atomically(&path, &toml_str)
-                                {
-                                    error!("Failed to save config to {:?}: {}", path, e);
-                                }
-                            });
-                        }
-                        Err(e) => error!("Failed to serialize config: {}", e),
+        if let Some(last) = self.pending_config_save {
+            let deadline = last + CONFIG_SAVE_DEBOUNCE;
+            if now >= deadline {
+                self.pending_config_save = None;
+                match toml::to_string_pretty(&self.config_manager.current_config) {
+                    Ok(toml_str) => {
+                        let path = self.config_manager.path.clone();
+                        std::thread::spawn(move || {
+                            if let Err(e) = crate::config::write_config_atomically(&path, &toml_str)
+                            {
+                                error!("Failed to save config to {:?}: {}", path, e);
+                            }
+                        });
                     }
-                } else {
-                    arm(deadline);
+                    Err(e) => error!("Failed to serialize config: {}", e),
                 }
+            } else {
+                arm(deadline);
             }
         }
 
@@ -336,8 +317,7 @@ impl App {
         // Saves are debounced, so a change made in the last few hundred
         // milliseconds before quitting would otherwise never reach disk. Write it
         // synchronously here rather than on a thread we are about to outlive.
-        if self.pending_config_save {
-            self.pending_config_save = false;
+        if self.pending_config_save.take().is_some() {
             match toml::to_string_pretty(&self.config_manager.current_config) {
                 Ok(toml_str) => {
                     if let Err(e) =

@@ -666,23 +666,23 @@ impl Terminal {
 
     /// Take any pending OSC 52 clipboard text decoded by the VT state machine.
     pub fn take_pending_clipboard(&mut self) -> Option<String> {
-        self.state.pending_clipboard.take()
+        self.state.gui.clipboard.take()
     }
 
     /// Take all pending OSC 52 / OSC 1337 clipboard requests (write, clear, query).
     pub fn take_pending_clipboard_requests(&mut self) -> Vec<crate::vt::ClipboardRequest> {
-        self.state.pending_clipboard = None;
-        std::mem::take(&mut self.state.pending_clipboard_requests)
+        self.state.gui.clipboard = None;
+        std::mem::take(&mut self.state.gui.clipboard_requests)
     }
 
     /// Take all pending desktop notifications (`OSC 9`, `OSC 99`, `OSC 777`).
     pub fn take_pending_notifications(&mut self) -> Vec<crate::vt::TerminalNotification> {
-        std::mem::take(&mut self.state.pending_notifications)
+        std::mem::take(&mut self.state.gui.notifications)
     }
 
     /// Take any pending user attention request (`OSC 1337;RequestAttention=...`).
     pub fn take_pending_user_attention(&mut self) -> Option<bool> {
-        self.state.pending_user_attention.take()
+        self.state.gui.user_attention.take()
     }
 
     /// Take any pending VT device query responses (DA1, DA2, DSR, CPR, DECRQM, OSC 10/11/12, OSC 7501, Kitty `a=q`).

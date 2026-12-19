@@ -223,11 +223,11 @@ impl App {
         } else {
             self.cached_ai_agents.clear();
         }
-        let tab_bar_h = self.get_tab_bar_height();
+        let style = &self.config_manager.current_config.window.tab_bar_style;
         let open = self.sidebar_open;
         for session in self.sessions.values_mut() {
             session.workspace.sidebar_open = open;
-            session.sync_all_pane_sizes(tab_bar_h);
+            session.sync_all_pane_sizes(session.tab_bar_height(style));
             // The panel is global, so every window's titlebar toggle has to
             // reflect it -- not just the one that was clicked.
             #[cfg(target_os = "macos")]

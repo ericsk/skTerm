@@ -44,8 +44,9 @@ jobs:
           sudo apt-get install -y libxkbcommon-dev libwayland-dev libasound2-dev fonts-noto-cjk fonts-dejavu-core
 
       # `--all-targets` also compiles the examples, which otherwise silently rot.
+      # Surface optional GPU checks' readback/skip messages even for passing tests.
       - name: Run Tests
-        run: cargo test --workspace --all-targets --verbose
+        run: cargo test --workspace --all-targets --locked --verbose -- --show-output
 
   lint:
     name: Lint (clippy + rustfmt)

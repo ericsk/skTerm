@@ -2,7 +2,8 @@
 
 use super::events::TAB_LABEL_REFRESH_INTERVAL;
 use super::pacer::{frame_interval_from_millihertz, FramePacer, PacerPoll};
-use crate::layout::{PaneId, Rect, SplitDirection, Workspace};
+use super::pty_timing::PtyTiming;
+use crate::layout::{PaneId, PollOutcome, Rect, SplitDirection, Workspace};
 use arboard::Clipboard;
 use skterm_render::{AgentPanelLayout, TermRenderer, TopRightButtons};
 use std::sync::{Arc, Mutex};
@@ -25,7 +26,8 @@ pub struct TerminalSession {
     pub window: Arc<Window>,
     pub renderer: TermRenderer,
     pub workspace: Workspace,
-    pub process_cache: crate::layout::ProcessTreeCache,
+    pub(super) pty_timing: Option<Box<PtyTiming>>,
+    pub process_cache: crate::agent_discovery::ProcessTreeCache,
     pub mouse_pos: (f32, f32),
     pub is_mouse_down: bool,
     pub selection_anchor: Option<(usize, usize)>,
@@ -561,7 +563,7 @@ impl TerminalSession {
                 let osc7501_agent_brand = osc7501_status
                     .as_ref()
                     .and_then(|rec| rec.app.as_deref())
-                    .map(crate::layout::osc7501_app_to_agent_name);
+                    .map(crate::agent_discovery::osc7501_app_to_agent_name);
                 let descendant_agent = terminal
                     .foreground_process_group_id()
                     .and_then(|pid| {
@@ -863,6 +865,88 @@ impl TerminalSession {
         }
     }
 
+    /// Both the PTY wakeup and the idle backstop must drain pending output.
+    /// Report status changes to the caller so it can refresh the sidebar once.
+    pub(super) fn poll_output(
+        &mut self,
+        active: bool,
+        clipboard: Option<&Arc<Mutex<Clipboard>>>,
+        policy: &str,
+    ) -> bool {
+        let outcome = PtyTiming::measure_poll(self.pty_timing.as_deref_mut(), || {
+            self.workspace.poll_all_ptys()
+        });
+        self.apply_output(outcome, active, false, clipboard, policy)
+    }
+
+    /// Keyboard and IME commits take the fast path: poll only the input target
+    /// for an immediate echo, then apply the same effects as a normal drain.
+    pub(super) fn send_input(
+        &mut self,
+        bytes: &[u8],
+        had_preedit: bool,
+        clipboard: Option<&Arc<Mutex<Clipboard>>>,
+        policy: &str,
+    ) -> bool {
+        let Some(tab) = self.workspace.active_tab_mut() else {
+            return false;
+        };
+        let pane = tab.active_pane_id;
+        let Some(term) = tab.active_terminal_mut() else {
+            return false;
+        };
+        let scrolled = term.grid().active().scroll_offset != 0;
+        term.grid_mut().active_mut().scroll_offset = 0;
+        let failed =
+            PtyTiming::write_input(self.pty_timing.as_deref_mut(), pane, term, bytes).is_err();
+        std::thread::yield_now();
+        let outcome = PtyTiming::measure_poll(self.pty_timing.as_deref_mut(), || {
+            let any_output = term.poll_pty();
+            PollOutcome {
+                active_tab_dirty: any_output,
+                any_output,
+                program_status_changed: term.take_program_status_dirty(),
+                ..PollOutcome::default()
+            }
+        });
+        let recovered = self.recover_exhausted_occlusion_on_input();
+        if failed {
+            tracing::warn!("Terminal input write failed");
+        }
+        self.apply_output(
+            outcome,
+            true,
+            recovered || had_preedit || scrolled,
+            clipboard,
+            policy,
+        )
+    }
+
+    fn apply_output(
+        &mut self,
+        outcome: PollOutcome,
+        active: bool,
+        immediate: bool,
+        clipboard: Option<&Arc<Mutex<Clipboard>>>,
+        policy: &str,
+    ) -> bool {
+        if outcome.any_output {
+            self.flush_osc52_clipboard(clipboard, policy);
+            if !active {
+                self.mark_unseen_output();
+            }
+        }
+        if outcome.program_status_changed {
+            self.last_tab_label_refresh = None;
+        }
+        if immediate {
+            self.request_redraw();
+        } else if outcome.needs_redraw() {
+            self.request_output_redraw();
+        }
+        outcome.program_status_changed
+    }
+
     pub fn flush_osc52_clipboard(
         &mut self,
         clipboard: Option<&Arc<Mutex<Clipboard>>>,
@@ -1029,6 +1113,7 @@ impl TerminalSession {
                 if let Some(text) = final_text {
                     let mut pasted = false;
                     if let Some(active_tab) = self.workspace.active_tab_mut() {
+                        let pane = active_tab.active_pane_id;
                         if let Some(terminal) = active_tab.active_terminal_mut() {
                             terminal.grid_mut().active_mut().scroll_offset = 0;
                             let bracketed = terminal.state.bracketed_paste;
@@ -1037,8 +1122,13 @@ impl TerminalSession {
                             } else {
                                 text
                             };
-                            let _ = terminal.write_to_pty(payload.as_bytes());
-                            pasted = true;
+                            pasted = PtyTiming::write_input(
+                                self.pty_timing.as_deref_mut(),
+                                pane,
+                                terminal,
+                                payload.as_bytes(),
+                            )
+                            .is_ok();
                         }
                     }
                     if pasted {

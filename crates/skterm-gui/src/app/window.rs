@@ -322,7 +322,8 @@ impl App {
             window: window.clone(),
             renderer,
             workspace,
-            process_cache: crate::layout::ProcessTreeCache::new(),
+            pty_timing: super::pty_timing::PtyTiming::from_env(),
+            process_cache: crate::agent_discovery::ProcessTreeCache::new(),
             mouse_pos: (0.0, 0.0),
             is_mouse_down: false,
             selection_anchor: None,
@@ -435,8 +436,7 @@ impl App {
                 if cur_x != Some(new_x) || cur_y != Some(new_y) {
                     self.config_manager.current_config.window.position_x = Some(new_x);
                     self.config_manager.current_config.window.position_y = Some(new_y);
-                    self.pending_config_save = true;
-                    self.last_config_change = Some(Instant::now());
+                    self.pending_config_save = Some(Instant::now());
                 }
             }
         }
@@ -462,8 +462,7 @@ impl App {
             if cur_x != Some(new_x) || cur_y != Some(new_y) {
                 self.config_manager.current_config.window.position_x = Some(new_x);
                 self.config_manager.current_config.window.position_y = Some(new_y);
-                self.pending_config_save = true;
-                self.last_config_change = Some(Instant::now());
+                self.pending_config_save = Some(Instant::now());
             }
         }
     }
@@ -531,8 +530,7 @@ impl App {
                 if let Some(pref) = self.preferences_window.as_mut() {
                     pref.sync_window_geometry(new_cols, new_rows);
                 }
-                self.pending_config_save = true;
-                self.last_config_change = Some(Instant::now());
+                self.pending_config_save = Some(Instant::now());
             }
             #[cfg(target_os = "macos")]
             {

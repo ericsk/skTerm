@@ -8,6 +8,7 @@ use super::menu::{
     build_context_menu, build_top_dropdown_menu, hit_test_dropdown_menu, TopMenuAction,
 };
 use super::session::ScrollbarDragState;
+use super::workspace::CloseTarget;
 use super::App;
 use crate::input::{
     encode_mouse_button, encode_mouse_motion, encode_mouse_wheel_step, resolve_mouse_report_coords,
@@ -683,48 +684,12 @@ impl App {
                         }
                     }
                     TabAction::NewTab => {
-                        let pty_opts = self.build_pty_options();
-                        let scrollback =
-                            self.config_manager.current_config.terminal.scrollback_lines;
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            let _ = session
-                                .workspace
-                                .new_tab_with_options(24, 80, scrollback, pty_opts);
-                            session.last_tab_label_refresh = None;
-                        }
-                        let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.request_redraw();
-                        }
+                        self.open_tab(window_id, self.pty_options_for(Some(window_id)))
                     }
                     TabAction::CloseTab(idx) => {
-                        let mut all_closed = false;
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            all_closed = session.workspace.close_tab_at(idx);
-                            session.last_tab_label_refresh = None;
-                        }
-                        if all_closed {
-                            self.sessions.remove(&window_id);
-                            self.session_order.retain(|&id| id != window_id);
-                            if self.sessions.is_empty() {
-                                event_loop.exit();
-                            }
-                        } else {
-                            let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                            if let Some(session) = self.sessions.get_mut(&window_id) {
-                                session.sync_all_pane_sizes(new_tab_bar_h);
-                                session.request_redraw();
-                            }
-                        }
+                        self.close_workspace_item(event_loop, window_id, CloseTarget::Tab(idx))
                     }
-                    TabAction::SelectTab(idx) => {
-                        if let Some(session) = self.sessions.get_mut(&window_id) {
-                            session.workspace.select_tab(idx);
-                            session.last_tab_label_refresh = None;
-                            session.request_redraw();
-                        }
-                    }
+                    TabAction::SelectTab(idx) => self.navigate(window_id, |ws| ws.select_tab(idx)),
                 }
                 return;
             }
@@ -787,29 +752,11 @@ impl App {
         }
 
         if spawn_agent_pane {
-            // Built here rather than at the top of the handler: this clones the
-            // shell args, TERM and the whole env map, so doing it for every
-            // mouse press and release was pure waste.
-            let pty_opts = self.build_pty_options();
-            let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-            let agent_cmd = crate::layout::default_new_agent_command();
-
-            if let Some(session) = self.sessions.get_mut(&window_id) {
-                let _ = session.workspace.split_active_pane(
-                    SplitDirection::Horizontal,
-                    24,
-                    80,
-                    scrollback,
-                    pty_opts,
-                );
-                session.sync_all_pane_sizes(tab_bar_h);
-                if let Some(tab) = session.workspace.active_tab_mut() {
-                    if let Some(term) = tab.active_terminal_mut() {
-                        let _ = term.write_to_pty(agent_cmd);
-                    }
-                }
-                session.request_redraw();
-            }
+            self.split_pane(
+                window_id,
+                SplitDirection::Horizontal,
+                Some(crate::agent_discovery::default_new_agent_command()),
+            );
             if self.editing_agent_pane.is_some() {
                 self.commit_agent_label_edit();
             }
@@ -917,8 +864,12 @@ impl App {
                     return;
                 }
 
-                self.active_session_id = Some(target_wid);
                 if let Some(target_session) = self.sessions.get_mut(&target_wid) {
+                    if !target_session.workspace.focus_tab_pane(tab_id, pane_id) {
+                        self.refresh_agent_cache();
+                        return;
+                    }
+                    self.active_session_id = Some(target_wid);
                     if target_wid != window_id {
                         target_session.window.focus_window();
                         #[cfg(target_os = "macos")]
@@ -935,26 +886,9 @@ impl App {
                             }
                         }
                     }
-                    if let Some(t_pos) = target_session
-                        .workspace
-                        .tabs
-                        .iter()
-                        .position(|t| t.id == tab_id)
-                    {
-                        target_session.workspace.select_tab(t_pos);
-                        target_session.last_tab_label_refresh = None;
-                    }
-                    if let Some(tab) = target_session.workspace.active_tab_mut() {
-                        tab.active_pane_id = pane_id;
-                        if tab.zoomed_pane_id.is_some() && tab.zoomed_pane_id != Some(pane_id) {
-                            tab.zoomed_pane_id = Some(pane_id);
-                        }
-                    }
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(target_wid);
-                if let Some(target_session) = self.sessions.get_mut(&target_wid) {
-                    target_session.sync_all_pane_sizes(new_tab_bar_h);
-                    target_session.request_redraw();
+                    target_session.finish_workspace_change(
+                        &self.config_manager.current_config.window.tab_bar_style,
+                    );
                 }
                 if self.sidebar_open {
                     self.refresh_agent_cache();
@@ -1104,7 +1038,6 @@ impl App {
                                             && my <= metrics.hit_y + metrics.hit_h
                                         {
                                             scrollbar_clicked = true;
-                                            active_tab.active_pane_id = *id;
 
                                             let (target_thumb_y, drag_offset_y) = if my
                                                 >= metrics.thumb_y
@@ -1130,6 +1063,7 @@ impl App {
                                                     new_offset.min(scrollback_len);
                                             }
 
+                                            active_tab.focus_pane(*id);
                                             session.dragging_scrollbar = Some(ScrollbarDragState {
                                                 pane_id: *id,
                                                 track_y: metrics.track_y,
@@ -1175,7 +1109,7 @@ impl App {
                                         ) {
                                             term.grid_mut().active_mut().selection = None;
                                             let _ = term.write_to_pty(&bytes);
-                                            tab.active_pane_id = pane_id;
+                                            tab.focus_pane(pane_id);
                                             if proto != MouseProtocol::X10 {
                                                 session.mouse_reported_button =
                                                     Some((pane_id, MouseButton::Left));
@@ -1204,7 +1138,7 @@ impl App {
                     {
                         session.selection_anchor = Some((row, col));
                         if let Some(tab) = session.workspace.active_tab_mut() {
-                            tab.active_pane_id = pane_id;
+                            tab.focus_pane(pane_id);
 
                             let now = Instant::now();
                             // Same threshold as the agent panel's rename gesture,
@@ -1288,7 +1222,6 @@ impl App {
                                 let proto = term.state.mouse_protocol;
                                 let fmt = term.state.mouse_format;
                                 if proto != MouseProtocol::None {
-                                    tab.active_pane_id = pane_id;
                                     let (report_y, report_x) =
                                         resolve_mouse_report_coords(fmt, row, col, px_x, px_y);
                                     if let Some(bytes) = encode_mouse_button(
@@ -1308,6 +1241,7 @@ impl App {
                                         }
                                         handled_by_protocol = true;
                                     }
+                                    tab.focus_pane(pane_id);
                                 }
                             }
                         }
@@ -1323,7 +1257,7 @@ impl App {
                     // Focus the pane under the right-click first
                     if let Some((pane_id, _, _)) = session.get_pane_and_cell_at(mx, my, tab_bar_h) {
                         if let Some(tab) = session.workspace.active_tab_mut() {
-                            tab.active_pane_id = pane_id;
+                            tab.focus_pane(pane_id);
                         }
                     }
 

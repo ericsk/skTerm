@@ -62,9 +62,44 @@ pub fn extract_core_theme_colors(theme: &RenderTheme) -> CoreThemeColors {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ConfigSource {
+    Disk,
+    Preferences,
+}
+
+impl ConfigSource {
+    fn pending_save(self, now: Instant) -> Option<Instant> {
+        match self {
+            Self::Disk => None,
+            Self::Preferences => Some(now),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ConfigDiff {
+    font_changed: bool,
+    decorations_changed: bool,
+}
+
+impl ConfigDiff {
+    fn between(old: &Config, new: &Config) -> Self {
+        Self {
+            font_changed: old.font.family != new.font.family
+                || (old.font.size - new.font.size).abs() > 0.01
+                || old.font.fallback_families != new.font.fallback_families,
+            decorations_changed: old.window.decorations != new.window.decorations,
+        }
+    }
+}
+
 impl App {
     pub fn build_render_theme(&self) -> RenderTheme {
-        let config = &self.config_manager.current_config;
+        Self::render_theme_for(&self.config_manager.current_config)
+    }
+
+    fn render_theme_for(config: &Config) -> RenderTheme {
         let preset = Theme::get(&config.colors.theme);
         let mut render_theme = RenderTheme {
             default_fg: preset.foreground,
@@ -207,42 +242,26 @@ impl App {
         render_theme
     }
 
-    /// Applies a configuration to every live session.
-    ///
-    /// `persist` controls whether the config is also written back to `config.toml`.
-    /// It MUST be `false` when the config originated from the file watcher, otherwise
-    /// the write re-triggers the watcher and the two feed each other in a loop.
-    pub fn apply_config_live(&mut self, new_cfg: &Config, persist: bool) {
+    /// Disk and preferences share one transition. Compare against the last
+    /// applied snapshot before committing the candidate, never against itself.
+    pub(super) fn apply_config_live(&mut self, new_cfg: Config, source: ConfigSource) {
+        let diff = ConfigDiff::between(&self.config_manager.current_config, &new_cfg);
         info!("Applying live configuration update to all terminal sessions...");
-        let old_font = self.config_manager.current_config.font.clone();
-        let old_decorations = self
-            .config_manager
-            .current_config
-            .window
-            .decorations
-            .clone();
-        let font_changed = old_font.family != new_cfg.font.family
-            || (old_font.size - new_cfg.font.size).abs() > 0.01
-            || old_font.fallback_families != new_cfg.font.fallback_families;
-        let decorations_changed = old_decorations != new_cfg.window.decorations;
-
-        self.config_manager.current_config = new_cfg.clone();
         let new_locale = crate::i18n::Locale::resolve(&new_cfg.window.language);
         crate::i18n::set_locale(new_locale);
         #[cfg(target_os = "macos")]
         crate::macos_menu::install_or_update_macos_menu(new_locale);
         if let Some(pref_win) = &mut self.preferences_window {
             // If config was reloaded from disk (not from the prefs UI itself), sync the open form.
-            if !persist {
-                pref_win.load_from_config(new_cfg);
+            if source == ConfigSource::Disk {
+                pref_win.load_from_config(&new_cfg);
             }
             pref_win.needs_redraw = true;
             pref_win.window.request_redraw();
         }
 
-        let render_theme = self.build_render_theme();
+        let render_theme = Self::render_theme_for(&new_cfg);
         let core_colors = extract_core_theme_colors(&render_theme);
-        let tab_bar_h = self.get_tab_bar_height();
 
         let cursor_shape = match new_cfg.cursor.shape.as_str() {
             "beam" => skterm_core::CursorShape::Beam,
@@ -251,12 +270,17 @@ impl App {
         };
 
         for session in self.sessions.values_mut() {
-            if font_changed {
-                let _ = session.renderer.update_font(
-                    &new_cfg.font.family,
-                    new_cfg.font.size,
-                    &new_cfg.font.fallback_families,
-                );
+            if diff.font_changed
+                && session
+                    .renderer
+                    .update_font(
+                        &new_cfg.font.family,
+                        new_cfg.font.size,
+                        &new_cfg.font.fallback_families,
+                    )
+                    .is_err()
+            {
+                tracing::warn!("Could not update the terminal font");
             }
             session
                 .renderer
@@ -273,7 +297,7 @@ impl App {
                 core_colors.palette_16,
                 core_colors.is_dark,
             );
-            if decorations_changed {
+            if diff.decorations_changed {
                 session
                     .window
                     .set_decorations(new_cfg.window.decorations != "none");
@@ -288,24 +312,54 @@ impl App {
                     ));
             }
             session.workspace.update_cursor_shape(cursor_shape);
-            session.sync_all_pane_sizes(tab_bar_h);
+            session.sync_all_pane_sizes(session.tab_bar_height(&new_cfg.window.tab_bar_style));
             session.request_redraw();
         }
 
-        // Mark dirty rather than writing here. `check_changed` fires on *every*
-        // preferences-window event, so dragging a slider used to spawn a writer
-        // thread per mouse move; those raced each other inside the same file and
-        // could leave invalid TOML on disk.
-        if persist {
-            self.pending_config_save = true;
-            self.last_config_change = Some(Instant::now());
-        }
+        self.config_manager.current_config = new_cfg;
+        // A disk snapshot supersedes any queued edit. Never echo it back to
+        // the watcher, even if a prior geometry save was still debouncing.
+        self.pending_config_save = source.pending_save(Instant::now());
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_preferences_schedule_a_write_back() {
+        let now = Instant::now();
+        assert_eq!(ConfigSource::Preferences.pending_save(now), Some(now));
+        assert_eq!(ConfigSource::Disk.pending_save(now), None);
+    }
+
+    #[test]
+    fn only_font_changes_reset_per_window_zoom() {
+        let old = Config::default();
+        let mut candidate = old.clone();
+        candidate.colors.theme = "dracula".into();
+        assert!(!ConfigDiff::between(&old, &candidate).font_changed);
+        candidate.font.size += 2.0;
+        candidate.window.decorations = "none".into();
+        assert_eq!(
+            ConfigDiff::between(&old, &candidate),
+            ConfigDiff {
+                font_changed: true,
+                decorations_changed: true,
+            }
+        );
+        assert_eq!(
+            ConfigDiff::between(&candidate, &candidate),
+            ConfigDiff {
+                font_changed: false,
+                decorations_changed: false,
+            }
+        );
+        let mut changed = old.clone();
+        changed.font.fallback_families.push("Example".into());
+        assert!(ConfigDiff::between(&old, &changed).font_changed);
+    }
 
     #[test]
     fn extract_core_theme_colors_classifies_dark_and_light_backgrounds() {

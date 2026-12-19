@@ -4,6 +4,8 @@
 //! `Es`, `Fr`, and `De`) with zero heap allocations on lookup, automatic OS locale
 //! detection, and live switching.
 
+pub(crate) mod preferences;
+
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -190,6 +192,9 @@ pub const fn strings(locale: Locale) -> &'static I18nStrings {
 /// Complete strongly-typed UI string table for menus and language preferences.
 #[derive(Debug, Clone, Copy)]
 pub struct I18nStrings {
+    pub terminal_create_failed: &'static str,
+    pub terminal_write_failed: &'static str,
+
     // macOS Application Menu (skTerm)
     pub app_about: &'static str,
     pub app_check_updates: &'static str,
@@ -278,6 +283,8 @@ pub struct I18nStrings {
 }
 
 pub const ZH_TW: I18nStrings = I18nStrings {
+    terminal_create_failed: "無法建立新的終端機。",
+    terminal_write_failed: "無法將指令送至新窗格。",
     app_about: "關於 skTerm",
     app_check_updates: "檢查更新...",
     app_preferences: "偏好設定...",
@@ -359,6 +366,8 @@ pub const ZH_TW: I18nStrings = I18nStrings {
 };
 
 pub const ZH_CN: I18nStrings = I18nStrings {
+    terminal_create_failed: "无法创建新终端。",
+    terminal_write_failed: "无法将命令发送到新窗格。",
     app_about: "关于 skTerm",
     app_check_updates: "检查更新...",
     app_preferences: "偏好设置...",
@@ -440,6 +449,8 @@ pub const ZH_CN: I18nStrings = I18nStrings {
 };
 
 pub const EN: I18nStrings = I18nStrings {
+    terminal_create_failed: "Could not create a new terminal.",
+    terminal_write_failed: "Could not send the command to the new pane.",
     app_about: "About skTerm",
     app_check_updates: "Check for Updates...",
     app_preferences: "Settings...",
@@ -521,6 +532,8 @@ pub const EN: I18nStrings = I18nStrings {
 };
 
 pub const JA: I18nStrings = I18nStrings {
+    terminal_create_failed: "新しいターミナルを作成できませんでした。",
+    terminal_write_failed: "新しいペインにコマンドを送信できませんでした。",
     app_about: "skTerm について",
     app_check_updates: "アップデートを確認...",
     app_preferences: "設定...",
@@ -602,6 +615,8 @@ pub const JA: I18nStrings = I18nStrings {
 };
 
 pub const KO: I18nStrings = I18nStrings {
+    terminal_create_failed: "새 터미널을 만들 수 없습니다.",
+    terminal_write_failed: "새 창에 명령을 보낼 수 없습니다.",
     app_about: "skTerm에 관하여",
     app_check_updates: "업데이트 확인...",
     app_preferences: "설정...",
@@ -683,6 +698,8 @@ pub const KO: I18nStrings = I18nStrings {
 };
 
 pub const ES: I18nStrings = I18nStrings {
+    terminal_create_failed: "No se pudo crear una terminal nueva.",
+    terminal_write_failed: "No se pudo enviar el comando al nuevo panel.",
     app_about: "Acerca de skTerm",
     app_check_updates: "Buscar actualizaciones...",
     app_preferences: "Ajustes...",
@@ -765,6 +782,8 @@ pub const ES: I18nStrings = I18nStrings {
 };
 
 pub const FR: I18nStrings = I18nStrings {
+    terminal_create_failed: "Impossible de créer un terminal.",
+    terminal_write_failed: "Impossible d’envoyer la commande au nouveau volet.",
     app_about: "À propos de skTerm",
     app_check_updates: "Rechercher des mises à jour...",
     app_preferences: "Réglages...",
@@ -847,6 +866,8 @@ pub const FR: I18nStrings = I18nStrings {
 };
 
 pub const DE: I18nStrings = I18nStrings {
+    terminal_create_failed: "Neues Terminal konnte nicht erstellt werden.",
+    terminal_write_failed: "Befehl konnte nicht an den neuen Bereich gesendet werden.",
     app_about: "Über skTerm",
     app_check_updates: "Nach Updates suchen...",
     app_preferences: "Einstellungen...",

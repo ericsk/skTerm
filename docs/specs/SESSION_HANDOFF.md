@@ -1,12 +1,8 @@
 # Session Handoff & 開發進度總表 (Development Progress Summary)
 
 ## 1. 當前專案狀態 (Current Project Status)
-* **當前分支**：`main`（已完全整合所有模組並通過全數自動化測試）
-* **最新進度階段**：**全域 AI Agent 面板階層重構、macOS 原生標題列配件、零配置滾動與 VSCode 多字體回退系統 (Global AI Panel Hierarchy, Native Titlebar Accessory, Zero-Alloc Grid & Multi-Font Engine)**
-* **自動化測試狀態**：全 Workspace **105 / 105 PASS**（100% 通過，0 Warning，0 Error）
-  - `skterm-core`：27 項單元測試 + 12 項 VT 相容性測試
-  - `skterm-gui`：35 項單元測試
-  - `skterm-render`：30 項單元測試 + 1 項 CJK 字型光柵化整合測試
+* **主要模組**：`skterm-core`、`skterm-render`、`skterm-gui`、`skterm-app`。執行緒與資料流見 [架構總覽](00_architecture_overview.md)。
+* **測試狀態**：以各平台當次 CI 結果為準；檢查 GPU 讀回與效能量測方式見 [驗證規格](08_testing_and_compatibility.md)。
 
 ---
 
@@ -47,7 +43,7 @@
 - [x] **零配置滾動行回收池 (`RowPool` / `recycled_rows`)**：
   - 滾動（`scroll_up`、`DECSTBM`、`IL`/`DL`）時循環重用被淘汰的 `Row` 記憶體緩衝區，達成大量文字輸出時零 Heap 分配。
 - [x] **零閒置耗電事件迴圈 (`ControlFlow::Wait` / `WaitUntil`) 與 Release 最佳化**：
-  - 終端靜止時完全休眠（0.0% CPU 佔用）；`Cargo.toml` Release Profile 啟用 `lto = "thin"`、`codegen-units = 1`、`panic = "abort"` 與 `strip = true`。
+  - 閒置時依工作期限喚醒，保留每秒一次的子程序存活檢查。
 - [x] **全緩衝區即時搜尋 (`Cmd+F`)、清空畫面 (`Cmd+K`) 與互動式捲軸**：
   - 支援跨 Scrollback 與當前畫面的關鍵字高亮搜尋與上下跳轉；`Cmd+K` 清空歷史與畫面；右側提供可拖曳捲軸並在打字時自動回到底部。
 - [x] **剪貼簿圖片直接貼上轉路徑 & 純文字 URL 自動偵測**：
@@ -59,8 +55,8 @@
 
 ## 3. 常用開發與驗證指令
 ```bash
-# 執行全 Workspace 105 項自動化單元與相容性測試
-cargo test --workspace
+# 執行全 Workspace 自動化單元與相容性測試
+cargo test --workspace --all-targets --locked -- --show-output
 
 # 啟動開發版 skTerm 終端模擬器
 cargo run -p skterm-app

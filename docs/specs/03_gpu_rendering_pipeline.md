@@ -3,13 +3,15 @@
 ## 1. 渲染架構與目標
 - **後端支援**：macOS (Metal)、Windows (DirectX 12 / Vulkan)、Linux (Vulkan / OpenGL)。
 - **目標幀率**：支援 60Hz / 120Hz+ ProMotion / G-Sync。
-- **零閒置耗電 (Damage Tracking)**：僅在畫面網格存在 Dirty lines、游標閃爍或動畫時提交 GPU RenderPass。
+- **依需要重繪**：dirty 標記用於判斷重繪需求；提交時仍然遍歷可見網格。僅在 `Presented` 後清除已繪製窗格的標記，逾時或遮蔽時保留。
 
 ---
 
 ## 2. 渲染階段劃分 (Render Pipeline Passes)
 
-渲染分為三層主要的繪圖流程：
+下圖概括文字繪製流程。圖片依 Kitty z-index 分成三層，位於儲存格背景之前、背景與文字之間或文字之上；選單等 UI 覆蓋其上。
+
+`renderer::images` 以 `(PaneId, texture_id)` 快取紋理。`PaneId` 在同一視窗內跨分頁唯一；局部紋理編號在終端重設（RIS）後繼續遞增。圖片放置、placeholder 合併、draw call 和淘汰共用相同鍵，不能使用陣列索引。快取超過 256 MiB 時依最近使用順序淘汰舊項目，保留本幀使用的紋理。
 
 ```mermaid
 graph TD
@@ -19,7 +21,7 @@ graph TD
     end
 
     subgraph "Pass 2: Glyph Text & CJK Atlas"
-        ATLAS["Dynamic Glyph Texture Atlas (cosmic-text / fontdue)"]
+        ATLAS["Dynamic Glyph Texture Atlas (ab_glyph / fontdue)"]
         TEXT["Text Quad Pipeline (Subpixel / Greyscale / RGBA Emoji)"]
     end
 

@@ -1,5 +1,8 @@
 //! Main Terminal Renderer combining wgpu Device, Queue, Surface, Atlas, Graphics Images, and Pipelines.
 
+mod images;
+
+use self::images::{ImageCache, ImageDrawCall, ImageSource, TextureKey, MAX_GPU_IMAGE_CACHE_BYTES};
 use crate::agent_panel::AgentPanelLayout;
 use crate::atlas::{GlyphAtlas, GlyphInfo};
 use crate::box_drawing::draw_custom_block_or_box_char;
@@ -13,10 +16,9 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 use tracing::info;
 use wgpu::{
-    Backends, CompositeAlphaMode, Device, DeviceDescriptor, Extent3d, Features, Instance,
-    InstanceDescriptor, Limits, Origin3d, PowerPreference, PresentMode, Queue,
-    RequestAdapterOptions, Surface, SurfaceConfiguration, TexelCopyBufferLayout,
-    TexelCopyTextureInfo, TextureAspect, TextureDimension, TextureFormat, TextureUsages,
+    Backends, CompositeAlphaMode, Device, DeviceDescriptor, Features, Instance, InstanceDescriptor,
+    Limits, PowerPreference, PresentMode, Queue, RequestAdapterOptions, Surface,
+    SurfaceConfiguration, TextureUsages,
 };
 use winit::window::Window;
 
@@ -348,6 +350,8 @@ impl PreeditOverlayLayout {
 
 /// Render descriptor for an individual pane on screen
 pub struct PaneRenderItem<'a> {
+    /// Stable across layout changes and tab switches; unique per terminal in this renderer.
+    pub pane_id: u32,
     pub grid: &'a ScreenGrid,
     pub rect_x: f32,
     pub rect_y: f32,
@@ -663,17 +667,6 @@ impl TopDropdownMenu {
     }
 }
 
-/// Maximum GPU texture memory retained in [`TermRenderer::image_cache`] before LRU eviction (256 MiB).
-const MAX_GPU_IMAGE_CACHE_BYTES: usize = 256 * 1024 * 1024;
-
-pub struct CachedGpuImage {
-    pub texture: wgpu::Texture,
-    pub view: wgpu::TextureView,
-    pub bind_group: wgpu::BindGroup,
-    pub byte_size: usize,
-    pub last_used_frame: u64,
-}
-
 /// Kitty/Ghostty z-index threshold separating images drawn *behind* non-default cell backgrounds
 /// (`z < INT32_MIN / 2`) from images drawn *above* cell backgrounds and *below* text (`.. 0`).
 pub const KITTY_Z_BELOW_BG_THRESHOLD: i32 = i32::MIN / 2;
@@ -749,14 +742,6 @@ pub fn contrast_cursor_fg(cursor_rgba: [f32; 4], default_bg: [f32; 4]) -> [f32; 
     } else {
         [1.0, 1.0, 1.0, 1.0]
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct ImageDrawCall {
-    texture_id: u32,
-    z_index: i32,
-    order: u32,
-    instance: ImageInstance,
 }
 
 /// Extract a 24-bit or 8-bit Kitty image/placement ID encoded in an SGR cell color
@@ -861,9 +846,8 @@ pub struct TermRenderer {
     pub fallback_families: Vec<String>,
     pub opacity: f32,
     pub image_sampler: wgpu::Sampler,
-    pub image_cache: HashMap<u32, CachedGpuImage>,
-    pub image_cache_bytes: usize,
-    frame_counter: u64,
+    // A wgpu bind group retains its texture view and the underlying texture.
+    image_cache: ImageCache<wgpu::BindGroup>,
 
     // Per-frame instance scratch buffers.
     //
@@ -1168,9 +1152,7 @@ impl TermRenderer {
             fallback_families: fallback_families.to_vec(),
             opacity: 1.0,
             image_sampler,
-            image_cache: HashMap::new(),
-            image_cache_bytes: 0,
-            frame_counter: 0,
+            image_cache: ImageCache::new(),
             // Pre-sized for a dense ~200x50 pane so even the first frames avoid
             // the realloc chain. These only ever grow to the high-water mark.
             bg_instances: Vec::with_capacity(4096),
@@ -1190,113 +1172,25 @@ impl TermRenderer {
         })
     }
 
-    fn ensure_image_texture_uploaded(
-        &mut self,
-        tex_id: u32,
-        width_px: u32,
-        height_px: u32,
-        rgba_data: &[u8],
-    ) -> bool {
-        if width_px == 0 || height_px == 0 {
-            return false;
-        }
-        let expected_bytes = (width_px as usize)
-            .saturating_mul(height_px as usize)
-            .saturating_mul(4);
-        if rgba_data.len() < expected_bytes {
-            return false;
-        }
-
-        if let Some(entry) = self.image_cache.get_mut(&tex_id) {
-            entry.last_used_frame = self.frame_counter;
-            return true;
-        }
-
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some(&format!("skterm_image_{tex_id}")),
-            size: Extent3d {
-                width: width_px,
-                height: height_px,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: TextureDimension::D2,
-            format: TextureFormat::Rgba8Unorm,
-            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-
-        self.queue.write_texture(
-            TexelCopyTextureInfo {
-                texture: &texture,
-                mip_level: 0,
-                origin: Origin3d::ZERO,
-                aspect: TextureAspect::All,
-            },
-            &rgba_data[..expected_bytes],
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width_px * 4),
-                rows_per_image: Some(height_px),
-            },
-            Extent3d {
-                width: width_px,
-                height: height_px,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some(&format!("skterm_image_bg_{tex_id}")),
-            layout: &self.pipeline.image_bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: wgpu::BindingResource::TextureView(&view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::Sampler(&self.image_sampler),
-                },
-            ],
-        });
-
-        self.image_cache_bytes = self.image_cache_bytes.saturating_add(expected_bytes);
-        self.image_cache.insert(
-            tex_id,
-            CachedGpuImage {
-                texture,
-                view,
-                bind_group,
-                byte_size: expected_bytes,
-                last_used_frame: self.frame_counter,
-            },
-        );
-        true
+    /// Number of resident terminal image textures, across all panes.
+    pub fn image_cache_len(&self) -> usize {
+        self.image_cache.len()
     }
 
-    fn evict_stale_gpu_images(&mut self) {
-        if self.image_cache_bytes <= MAX_GPU_IMAGE_CACHE_BYTES {
-            return;
-        }
-        let cur_frame = self.frame_counter;
-        let mut stale: Vec<(u64, u32)> = self
-            .image_cache
-            .iter()
-            .filter(|(_, entry)| entry.last_used_frame < cur_frame)
-            .map(|(&id, entry)| (entry.last_used_frame, id))
-            .collect();
-        stale.sort_unstable_by_key(|&(f, _)| f);
-        for (_, victim_id) in stale {
-            if self.image_cache_bytes <= MAX_GPU_IMAGE_CACHE_BYTES {
-                break;
-            }
-            if let Some(removed) = self.image_cache.remove(&victim_id) {
-                self.image_cache_bytes = self.image_cache_bytes.saturating_sub(removed.byte_size);
-            }
-        }
+    /// RGBA pixel bytes currently retained for terminal images.
+    pub fn image_cache_bytes(&self) -> usize {
+        self.image_cache.bytes()
+    }
+
+    fn ensure_image_texture_uploaded(&mut self, source: ImageSource<'_>) -> Option<TextureKey> {
+        self.image_cache.ensure_uploaded(source, |src| {
+            src.upload(
+                &self.device,
+                &self.queue,
+                &self.pipeline,
+                &self.image_sampler,
+            )
+        })
     }
 
     pub fn update_padding(&mut self, pad_x: f32, pad_y: f32) {
@@ -2125,7 +2019,7 @@ impl TermRenderer {
         // for the compositor to hand back a free swapchain image.
         let acquire_ns = self.perf.since(frame_start);
 
-        self.frame_counter = self.frame_counter.wrapping_add(1);
+        self.image_cache.begin_frame();
         self.atlas.begin_frame();
 
         // Borrow the persistent scratch buffers for the duration of this frame.
@@ -2151,7 +2045,6 @@ impl TermRenderer {
         glyph_tier5.clear();
         glyph_tier7_ui.clear();
         image_draw_calls.clear();
-        let mut next_image_order: u32 = 0;
 
         // Everything from here to the "Upload instances to GPU buffers" marker is the
         // CPU-side instance build -- the only part dirty tracking could skip.
@@ -2485,23 +2378,17 @@ impl TermRenderer {
                     img.uv_bounds(),
                     pane_bounds,
                 ) {
-                    if self.ensure_image_texture_uploaded(
-                        img.id,
-                        img.width_px,
-                        img.height_px,
-                        &img.rgba_data,
-                    ) {
-                        let order = next_image_order;
-                        next_image_order = next_image_order.wrapping_add(1);
-                        image_draw_calls.push(ImageDrawCall {
-                            texture_id: img.id,
-                            z_index: img.z_index,
-                            order,
-                            instance: ImageInstance {
+                    let source = ImageSource::placement(pane.pane_id, img);
+                    if let Some(key) = self.ensure_image_texture_uploaded(source) {
+                        ImageDrawCall::push(
+                            &mut image_draw_calls,
+                            key,
+                            img.z_index,
+                            ImageInstance {
                                 rect: clipped_rect,
                                 uv: clipped_uv,
                             },
-                        });
+                        );
                     }
                 }
             }
@@ -2969,64 +2856,19 @@ impl TermRenderer {
                                                 pane_bounds,
                                             )
                                         {
-                                            if self.ensure_image_texture_uploaded(
-                                                stored.texture_id,
-                                                stored.width_px,
-                                                stored.height_px,
-                                                &stored.rgba_data,
-                                            ) {
-                                                // Coalesce horizontally adjacent placeholder tiles of the
-                                                // same row & image to avoid subpixel seams and cut draw calls.
-                                                let merged = if let Some(last) =
-                                                    image_draw_calls.last_mut()
-                                                {
-                                                    if last.texture_id == stored.texture_id
-                                                        && last.z_index == 0
-                                                        && (last.instance.rect[1] - clipped_rect[1])
-                                                            .abs()
-                                                            < 1e-3
-                                                        && (last.instance.rect[3] - clipped_rect[3])
-                                                            .abs()
-                                                            < 1e-3
-                                                        && ((last.instance.rect[0]
-                                                            + last.instance.rect[2])
-                                                            - clipped_rect[0])
-                                                            .abs()
-                                                            < 1e-2
-                                                        && (last.instance.uv[1] - clipped_uv[1])
-                                                            .abs()
-                                                            < 1e-4
-                                                        && (last.instance.uv[3] - clipped_uv[3])
-                                                            .abs()
-                                                            < 1e-4
-                                                        && (last.instance.uv[2] - clipped_uv[0])
-                                                            .abs()
-                                                            < 1e-3
-                                                    {
-                                                        last.instance.rect[2] += clipped_rect[2];
-                                                        last.instance.uv[2] = clipped_uv[2];
-                                                        true
-                                                    } else {
-                                                        false
-                                                    }
-                                                } else {
-                                                    false
-                                                };
-
-                                                if !merged {
-                                                    let order = next_image_order;
-                                                    next_image_order =
-                                                        next_image_order.wrapping_add(1);
-                                                    image_draw_calls.push(ImageDrawCall {
-                                                        texture_id: stored.texture_id,
-                                                        z_index: 0,
-                                                        order,
-                                                        instance: ImageInstance {
-                                                            rect: clipped_rect,
-                                                            uv: clipped_uv,
-                                                        },
-                                                    });
-                                                }
+                                            let source =
+                                                ImageSource::placeholder(pane.pane_id, stored);
+                                            if let Some(key) =
+                                                self.ensure_image_texture_uploaded(source)
+                                            {
+                                                ImageDrawCall::push_placeholder(
+                                                    &mut image_draw_calls,
+                                                    key,
+                                                    ImageInstance {
+                                                        rect: clipped_rect,
+                                                        uv: clipped_uv,
+                                                    },
+                                                );
                                             }
                                         }
                                     }
@@ -3672,12 +3514,8 @@ impl TermRenderer {
         //   - Tier 2: `z < INT32_MIN / 2` (behind non-default cell backgrounds)
         //   - Tier 4: `INT32_MIN / 2 <= z < 0` (above cell backgrounds, below text/decorations/cursor)
         //   - Tier 6: `z >= 0` (above text/decorations/cursor, below UI overlays)
-        image_draw_calls.retain(|c| self.image_cache.contains_key(&c.texture_id));
-        image_draw_calls.sort_unstable_by_key(|c| (c.z_index, c.order));
-        let below_bg_end = image_draw_calls
-            .partition_point(|c| classify_image_z_layer(c.z_index) == ImageZLayer::BelowCellBg);
-        let below_text_end = image_draw_calls
-            .partition_point(|c| classify_image_z_layer(c.z_index) != ImageZLayer::AboveText);
+        // Only successfully cached keys enter the list. Eviction runs after submission.
+        let (below_bg_end, below_text_end) = ImageDrawCall::sort_by_layer(&mut image_draw_calls);
 
         if !image_draw_calls.is_empty() {
             self.pipeline
@@ -3732,17 +3570,12 @@ impl TermRenderer {
             }
 
             // Tier 2: Kitty images with `z < INT32_MIN / 2` (behind non-default cell backgrounds)
-            if below_bg_end > 0 {
-                render_pass.set_pipeline(&self.pipeline.image_pipeline);
-                render_pass.set_vertex_buffer(0, self.pipeline.image_instance_buffer.slice(..));
-                for (idx, call) in image_draw_calls[..below_bg_end].iter().enumerate() {
-                    if let Some(entry) = self.image_cache.get(&call.texture_id) {
-                        render_pass.set_bind_group(1, &entry.bind_group, &[]);
-                        let idx = idx as u32;
-                        render_pass.draw(0..6, idx..idx + 1);
-                    }
-                }
-            }
+            self.image_cache.draw_layer(
+                &mut render_pass,
+                &self.pipeline,
+                &image_draw_calls,
+                0..below_bg_end,
+            );
 
             // Tier 3: Non-default cell backgrounds, search highlights, semantic prompt marks
             if t3_bg_end > t3_bg_start {
@@ -3752,20 +3585,12 @@ impl TermRenderer {
             }
 
             // Tier 4: Kitty images with `INT32_MIN / 2 <= z < 0` (above cell bgs, below text/decor/cursor)
-            if below_text_end > below_bg_end {
-                render_pass.set_pipeline(&self.pipeline.image_pipeline);
-                render_pass.set_vertex_buffer(0, self.pipeline.image_instance_buffer.slice(..));
-                for (offset, call) in image_draw_calls[below_bg_end..below_text_end]
-                    .iter()
-                    .enumerate()
-                {
-                    if let Some(entry) = self.image_cache.get(&call.texture_id) {
-                        render_pass.set_bind_group(1, &entry.bind_group, &[]);
-                        let idx = (below_bg_end + offset) as u32;
-                        render_pass.draw(0..6, idx..idx + 1);
-                    }
-                }
-            }
+            self.image_cache.draw_layer(
+                &mut render_pass,
+                &self.pipeline,
+                &image_draw_calls,
+                below_bg_end..below_text_end,
+            );
 
             // Tier 5a: Selection, focused solid block cursor, underlines/overline/strikethrough/hyperlink hover,
             // procedural box-drawing/block/braille/sextant geometry, and inline IME preedit bg
@@ -3790,17 +3615,12 @@ impl TermRenderer {
             }
 
             // Tier 6: Kitty images with `z >= 0` & Unicode placeholders (above text)
-            if below_text_end < image_draw_calls.len() {
-                render_pass.set_pipeline(&self.pipeline.image_pipeline);
-                render_pass.set_vertex_buffer(0, self.pipeline.image_instance_buffer.slice(..));
-                for (offset, call) in image_draw_calls[below_text_end..].iter().enumerate() {
-                    if let Some(entry) = self.image_cache.get(&call.texture_id) {
-                        render_pass.set_bind_group(1, &entry.bind_group, &[]);
-                        let idx = (below_text_end + offset) as u32;
-                        render_pass.draw(0..6, idx..idx + 1);
-                    }
-                }
-            }
+            self.image_cache.draw_layer(
+                &mut render_pass,
+                &self.pipeline,
+                &image_draw_calls,
+                below_text_end..image_draw_calls.len(),
+            );
 
             // Tier 7: UI Chrome & Overlays (tab bar, AI agents panel, Find bar, toasts, dropdown menus)
             if t7_bg_end > t7_bg_start {
@@ -3816,7 +3636,7 @@ impl TermRenderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
-        self.evict_stale_gpu_images();
+        self.image_cache.evict_stale(MAX_GPU_IMAGE_CACHE_BYTES);
 
         if let Some(overlay) = overlay_fn {
             overlay(&self.device, &self.queue, &view, &self.config);

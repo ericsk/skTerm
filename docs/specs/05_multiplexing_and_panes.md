@@ -8,11 +8,11 @@ pub enum PaneNode {
     /// 包含終端實例的葉節點
     Leaf {
         id: PaneId,
-        terminal_id: TerminalId,
-        is_focused: bool,
+        terminal: Terminal,
     },
     /// 包含分割子節點的內部節點
     Split {
+        id: u32,
         direction: SplitDirection, // Horizontal / Vertical
         ratio: f32,                // 分割比例 (例如 0.5)
         first: Box<PaneNode>,
@@ -25,9 +25,11 @@ pub enum PaneNode {
 
 ## 2. 佈局計算、窗格互動與事件調度
 - **動態尺寸計算**：根據父視窗的像素尺寸與 Padding，遞迴遍歷 BSP 樹計算各個 Pane 網格的實際像素邊界 (Rect)。
-- **獨立 PTY/Screen 實例**：每個 Pane 擁有獨立的 `PtyProcess` 與 `ScreenGrid`，彼此不受阻塞。
+- **操作入口**：鍵盤、選單和滑鼠透過 `app::workspace` 共用操作。變更後以目標視窗的縮放比例和分頁數同步可見窗格的網格、PTY 尺寸、焦點和標題，並要求重繪。
+- **焦點與放大**：`Tab::focus_pane` 先驗證目標，放大時可見窗格跟隨焦點。Agent 卡片的分頁或窗格已失效時，不切換目標；新增 Agent 只向成功建立的窗格寫入。
+- **移除分頁**：關閉背景分頁或其 Shell 退出時保留選取的 `TabId`。關閉目前分頁時優先選右鄰，否則選左鄰；最後一個分頁關閉時清理視窗。
 - **窗格分隔線拖曳調整 (Splitter Dragging Resize)**：
-  - 滑鼠移至 BSP 窗格間的分隔線時自動變換游標為雙向調整箭頭（`CursorIcon::ColResize` 或 `CursorIcon::RowResize`），按住左鍵拖曳可平滑調整 `Split::ratio`（限制範圍 `0.1..=0.9`），並即時觸發子窗格 PTY `resize` 與緩衝區 Reflow。
+  - 滑鼠移至 BSP 窗格間的分隔線時自動變換游標為雙向調整箭頭（`CursorIcon::ColResize` 或 `CursorIcon::RowResize`），按住左鍵拖曳可平滑調整 `Split::ratio`（限制範圍 `0.05..=0.95`），並即時觸發子窗格 PTY `resize` 與緩衝區 Reflow。
 - **單一窗格最大化縮放 (Pane Zoom / Maximize)**：
   - 支援 `Cmd + Shift + Enter`（macOS）或 `Ctrl + Shift + Enter`（Windows/Linux）將當前焦點窗格暫時全螢幕放大至整個主工作區，再次按下則無損還原原本的多窗格切分比例。
 - **跨平台快捷鍵規範分流**：
@@ -41,7 +43,7 @@ pub enum PaneNode {
     - `Cmd + 1~9`：直達第 1~9 個分頁。
     - `Cmd + F` / `Cmd + K`：開啟搜尋列 / 清空終端畫面與歷史紀錄。
   - **Linux / Windows**：採用 `Ctrl + Shift + <Key>` 與 `Ctrl + 1~9` 組合鍵，避免與終端基本控制碼衝突：
-    - `Ctrl + Shift + D` / `Ctrl + Shift + E`：分割窗格。
+    - `Ctrl + Shift + D` / `Ctrl + Shift + H`：分割窗格。
     - `Ctrl + Shift + Enter`：切換窗格最大化/還原。
     - `Ctrl + Shift + W`：關閉窗格。
     - `Ctrl + Shift + T`：新增分頁。
@@ -81,6 +83,6 @@ pub enum PaneNode {
   - AppKit 的動作回呼不經由 winit 事件流，故以單調遞增的點擊計數器傳遞，`about_to_wait` 每輪比對計數差值，避免兩次輪詢間的點擊遺失。
   - 鍵盤入口維持 `Cmd + Shift + A`。
 - **跨分頁 Agent 自動發現與導覽 (`App::scan_all_ai_agents`)**：
-  - 透過 `ProcessTreeCache` 跨所有 `TerminalSession`、分頁與窗格掃描正在執行的 AI Agent 實例（如 Antigravity CLI、Claude Code、Gemini CLI、Jetski），並於每張卡片標示歸屬徽章（如 `Tab 1 · #1`、`Tab 2 · #1`）。
+  - 透過 `agent_discovery` 的 `ProcessTreeCache` 跨所有 `TerminalSession`、分頁與窗格掃描正在執行的 AI Agent 實例（如 Antigravity CLI、Claude Code、Gemini CLI、Jetski），並於每張卡片標示歸屬徽章（如 `Tab 1 · #1`、`Tab 2 · #1`）。
   - 點擊面板 Agent 卡片時，自動切換至目標分頁並聚焦該窗格。
 

@@ -1,6 +1,7 @@
 //! Top dropdown menu, right-click context menu, and native OS menu action execution.
 
 use super::events::NativeMenuAction;
+use super::workspace::CloseTarget;
 use super::App;
 use crate::i18n::{current_locale, strings, Locale};
 use crate::layout::SplitDirection;
@@ -441,7 +442,7 @@ impl App {
         &mut self,
         event_loop: &ActiveEventLoop,
         window_id: WindowId,
-        tab_bar_h: f32,
+        _tab_bar_h: f32,
         action: TopMenuAction,
     ) {
         match action {
@@ -477,34 +478,10 @@ impl App {
                 }
             }
             TopMenuAction::SplitHorizontal => {
-                let pty_opts = self.build_pty_options();
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session.workspace.split_active_pane(
-                        SplitDirection::Horizontal,
-                        24,
-                        80,
-                        scrollback,
-                        pty_opts,
-                    );
-                    session.sync_all_pane_sizes(tab_bar_h);
-                    session.request_redraw();
-                }
+                self.split_pane(window_id, SplitDirection::Horizontal, None)
             }
             TopMenuAction::SplitVertical => {
-                let pty_opts = self.build_pty_options();
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session.workspace.split_active_pane(
-                        SplitDirection::Vertical,
-                        24,
-                        80,
-                        scrollback,
-                        pty_opts,
-                    );
-                    session.sync_all_pane_sizes(tab_bar_h);
-                    session.request_redraw();
-                }
+                self.split_pane(window_id, SplitDirection::Vertical, None)
             }
             TopMenuAction::ToggleAiSidebar => {
                 self.toggle_sidebar();
@@ -517,22 +494,11 @@ impl App {
                 self.open_preferences_window(event_loop);
             }
             TopMenuAction::NewTabDefault => {
-                let pty_opts = self.build_pty_options();
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                let pty_opts = self.pty_options_for(Some(window_id));
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabBash => {
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 let bash_path = if std::path::Path::new("/bin/bash").exists() {
                     "/bin/bash"
                 } else {
@@ -540,21 +506,10 @@ impl App {
                 };
                 pty_opts.shell = Some(bash_path.to_string());
                 pty_opts.args = vec!["--login".to_string()];
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabZsh => {
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 let zsh_path = if std::path::Path::new("/bin/zsh").exists() {
                     "/bin/zsh"
                 } else {
@@ -562,21 +517,10 @@ impl App {
                 };
                 pty_opts.shell = Some(zsh_path.to_string());
                 pty_opts.args = vec!["--login".to_string()];
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabFish => {
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 let fish_path = [
                     "/usr/bin/fish",
                     "/usr/local/bin/fish",
@@ -588,43 +532,21 @@ impl App {
                 .unwrap_or("/usr/bin/fish");
                 pty_opts.shell = Some(fish_path.to_string());
                 pty_opts.args = vec!["--login".to_string()];
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabCmd => {
                 #[allow(unused_mut)]
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 #[cfg(target_os = "windows")]
                 {
                     pty_opts.shell = Some(skterm_core::find_cmd());
                     pty_opts.args = vec![];
                 }
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabWinPowerShell => {
                 #[allow(unused_mut)]
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 #[cfg(target_os = "windows")]
                 {
                     if let Some(path) = skterm_core::find_windows_powershell() {
@@ -632,22 +554,11 @@ impl App {
                         pty_opts.args = vec!["-NoLogo".to_string()];
                     }
                 }
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabPwsh => {
                 #[allow(unused_mut)]
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 #[cfg(target_os = "windows")]
                 {
                     if let Some(path) = skterm_core::find_pwsh_path() {
@@ -655,22 +566,11 @@ impl App {
                         pty_opts.args = vec!["-NoLogo".to_string()];
                     }
                 }
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::NewTabGitBash => {
                 #[allow(unused_mut)]
-                let mut pty_opts = self.build_pty_options();
+                let mut pty_opts = self.pty_options_for(Some(window_id));
                 #[cfg(target_os = "windows")]
                 {
                     if let Some(path) = skterm_core::find_git_bash_path() {
@@ -678,18 +578,7 @@ impl App {
                         pty_opts.args = vec!["--login".to_string(), "-i".to_string()];
                     }
                 }
-                let scrollback = self.config_manager.current_config.terminal.scrollback_lines;
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    let _ = session
-                        .workspace
-                        .new_tab_with_options(24, 80, scrollback, pty_opts);
-                    session.last_tab_label_refresh = None;
-                }
-                let new_tab_bar_h = self.get_tab_bar_height_for(window_id);
-                if let Some(session) = self.sessions.get_mut(&window_id) {
-                    session.sync_all_pane_sizes(new_tab_bar_h);
-                    session.request_redraw();
-                }
+                self.open_tab(window_id, pty_opts);
             }
             TopMenuAction::Exit => {
                 event_loop.exit();
@@ -813,22 +702,7 @@ impl App {
             }
             NativeMenuAction::CloseTabOrPane => {
                 if let Some(wid) = target_wid {
-                    let all_panes_closed = if let Some(session) = self.sessions.get_mut(&wid) {
-                        let closed = session.workspace.close_active_pane();
-                        session.last_tab_label_refresh = None;
-                        closed
-                    } else {
-                        false
-                    };
-                    if all_panes_closed {
-                        self.handle_close_requested(event_loop, wid);
-                    } else {
-                        let new_tab_bar_h = self.get_tab_bar_height_for(wid);
-                        if let Some(session) = self.sessions.get_mut(&wid) {
-                            session.sync_all_pane_sizes(new_tab_bar_h);
-                            session.request_redraw();
-                        }
-                    }
+                    self.close_workspace_item(event_loop, wid, CloseTarget::ActivePane);
                 }
             }
             NativeMenuAction::CloseWindow => {
@@ -898,69 +772,51 @@ impl App {
             }
             NativeMenuAction::SelectPrevTab => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        session.workspace.prev_tab();
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.prev_tab();
+                    });
                 }
             }
             NativeMenuAction::SelectNextTab => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        session.workspace.next_tab();
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.next_tab();
+                    });
                 }
             }
             NativeMenuAction::MoveTabLeft => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        session.workspace.move_tab_left();
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.move_tab_left();
+                    });
                 }
             }
             NativeMenuAction::MoveTabRight => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        session.workspace.move_tab_right();
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.move_tab_right();
+                    });
                 }
             }
             NativeMenuAction::FocusPrevPane => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        if let Some(tab) = session.workspace.active_tab_mut() {
-                            tab.focus_prev();
-                        }
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.cycle_pane(true);
+                    });
                 }
             }
             NativeMenuAction::FocusNextPane => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        if let Some(tab) = session.workspace.active_tab_mut() {
-                            tab.focus_next();
-                        }
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.cycle_pane(false);
+                    });
                 }
             }
             NativeMenuAction::ToggleZoomPane => {
                 if let Some(wid) = target_wid {
-                    if let Some(session) = self.sessions.get_mut(&wid) {
-                        session.workspace.toggle_zoom_active_pane();
-                        session.sync_all_pane_sizes(tab_bar_h);
-                        session.request_redraw();
-                    }
+                    self.navigate(wid, |ws| {
+                        ws.toggle_zoom_active_pane();
+                    });
                 }
             }
             NativeMenuAction::EqualizePanes => {

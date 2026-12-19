@@ -16,7 +16,7 @@ graph LR
     subgraph "skterm-core::pty"
         PtyWrapper["PtySystem Wrapper"]
         ReaderThread["PtyReader (Background Thread)"]
-        WriterThread["PtyWriter (Background Thread)"]
+        Writer["PtyProcess::write_all (caller thread)"]
     end
 
     subgraph "Terminal Core & UI"
@@ -27,26 +27,28 @@ graph LR
     ConPTY --- PtyWrapper
     PosixPTY --- PtyWrapper
     PtyWrapper --> ReaderThread
-    PtyWrapper --> WriterThread
-    ReaderThread -->|MPSC Batch Channel| VTE
-    EventLoop -->|KeyBytes Channel| WriterThread
+    ReaderThread -->|Bounded queue and wakeup| EventLoop
+    EventLoop -->|poll_pty| VTE
+    EventLoop -->|Synchronous input| Writer
+    VTE -->|Protocol replies| Writer
+    Writer --> PtyWrapper
 ```
 
 ---
 
+`PtyWakeup` 和 `about_to_wait` 共用 `TerminalSession::poll_output`。每個 reader 最多排隊 256 筆事件、每次讀取最多 64 KiB；每個終端讀到約 4 MiB 後讓出，餘量會重新觸發喚醒。此門檻並非整個 UI 的時間上限。鍵盤與 IME 寫入後會試讀該窗格以縮短回顯延遲；所有入口共用輸出後的通知、剪貼簿政策、狀態更新與重繪判斷。
+
 ## 2. 視窗尺寸變更 (Resize Handling)
 當 UI 視窗尺寸改變時：
 1. 計算新網格尺寸：`cols = floor(width / cell_width)`, `rows = floor(height / cell_height)`。
-2. 發送 `PtySize { rows, cols, pixel_width, pixel_height }` 至 PTY。
-3. Unix 自動觸發 `ioctl(TIOCSWINSZ)` 並向子行程發送 `SIGWINCH` 信號；Windows 更新 ConPTY 緩衝區尺寸。
-4. Terminal Core 執行 `grid.resize(rows, cols)` 與 Reflow。
+2. 更新儲存格像素尺寸。行列改變時先執行 `grid.resize(rows, cols)` 與 Reflow。
+3. 行列或像素尺寸改變時發送 `PtySize { rows, cols, pixel_width, pixel_height }` 至 PTY。Unix 使用 `TIOCSWINSZ`；Windows 更新 ConPTY 緩衝區尺寸。
 
 ---
 
-## 3. 零閒置耗電事件迴圈調度 (Idle-Power Event Loop Scheduling)
-- **動態休眠策略 (`ControlFlow::Wait` vs `WaitUntil`)**：
-  - 當終端無新 PTY 輸出且游標處於靜止或視窗失焦時，事件迴圈自動切換為 `ControlFlow::Wait`，完全釋放 CPU，達成 **0.0% 閒置 CPU 佔用率**。
-  - 僅在需要處理游標閃爍定時器（`blink_interval_ms`）或 AI Agent 狀態輪詢時，以精確的 `ControlFlow::WaitUntil(next_deadline)` 喚醒，避免無意義的高頻忙碌輪詢（Busy Polling）。
+## 3. 閒置事件迴圈調度
+- `ControlFlow::WaitUntil` 使用重繪、動畫、解除遮蔽、設定檔寫入等工作中最早的期限；側邊欄開啟時另安排 Agent 掃描。
+- 每秒安排一次子程序存活檢查作為後備，避免子程序已退出但其他程序仍持有 PTY 時無法清理。不保證閒置 CPU 恆為零。
 
 ---
 

@@ -29,6 +29,32 @@ pub fn render_info() -> &'static str {
 }
 
 #[cfg(test)]
+fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    fn block_on_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(v) => return v,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    let instance = wgpu::Instance::default();
+    let adapter = block_on_ready(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::LowPower,
+        ..Default::default()
+    }))
+    .inspect_err(|err| eprintln!("Skipping headless GPU check: {err}"))
+    .ok()?;
+    block_on_ready(adapter.request_device(&wgpu::DeviceDescriptor::default()))
+        .inspect_err(|err| eprintln!("Skipping headless GPU check: {err}"))
+        .ok()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
