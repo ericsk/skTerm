@@ -2,7 +2,7 @@
 
 #define MyAppName "skTerm"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.3.1"
+  #define MyAppVersion "0.3.2"
 #endif
 #define MyAppPublisher "skTerm Developers"
 #define MyAppURL "https://github.com/ericsk/skTerm"
