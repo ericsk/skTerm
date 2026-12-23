@@ -255,18 +255,7 @@ impl App {
             // 2. Handling Text Selection Dragging
             if session.is_mouse_down {
                 if let Some((row, col)) = session.get_active_pane_cell_clamped(mx, my, tab_bar_h) {
-                    let anchor = session.selection_anchor.unwrap_or((row, col));
-                    if (row, col) != anchor {
-                        session.has_dragged_selection = true;
-                    }
-                    if let Some(tab) = session.workspace.active_tab_mut() {
-                        if let Some(term) = tab.active_terminal_mut() {
-                            term.grid_mut()
-                                .active_mut()
-                                .extend_selection_to(anchor, (row, col));
-                            session.request_redraw();
-                        }
-                    }
+                    session.drag_selection_to(row, col);
                 }
             } else {
                 if over_ai || over_prefs {
@@ -1136,7 +1125,6 @@ impl App {
                     if let Some((pane_id, row, col)) =
                         session.get_pane_and_cell_at(mx, my, tab_bar_h)
                     {
-                        session.selection_anchor = Some((row, col));
                         if let Some(tab) = session.workspace.active_tab_mut() {
                             tab.focus_pane(pane_id);
 
@@ -1152,16 +1140,15 @@ impl App {
                             session.last_click_time = now;
 
                             if let Some(terminal) = tab.active_terminal_mut() {
+                                let anchor = (terminal.grid().active().global_row(row), col);
+                                session.selection_anchor = Some(anchor);
                                 match session.click_count {
                                     2 => terminal.grid_mut().active_mut().select_word_at(row, col),
                                     3 => terminal.grid_mut().active_mut().select_line_at(row),
                                     _ => {
-                                        terminal.grid_mut().active_mut().selection =
-                                            Some(Selection::new(
-                                                (row, col),
-                                                (row, col),
-                                                SelectionMode::Simple,
-                                            ));
+                                        terminal.grid_mut().active_mut().selection = Some(
+                                            Selection::new(anchor, anchor, SelectionMode::Simple),
+                                        );
                                     }
                                 }
                                 session.request_redraw();
@@ -1388,6 +1375,9 @@ impl App {
                                 .grid_mut()
                                 .active_mut()
                                 .scroll_display(lines_y as isize);
+                            if session.is_mouse_down && active_pane_id == Some(target_pane) {
+                                session.drag_selection_to(row, col);
+                            }
                             session.last_scroll_time = Some(Instant::now());
                             session.request_redraw();
                         }

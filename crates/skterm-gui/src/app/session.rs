@@ -306,6 +306,23 @@ pub fn monitor_frame_interval(window: &Window) -> Duration {
 }
 
 impl TerminalSession {
+    pub(super) fn drag_selection_to(&mut self, row: usize, col: usize) {
+        let Some(anchor) = self.selection_anchor else {
+            return;
+        };
+        if let Some(term) = self
+            .workspace
+            .active_tab_mut()
+            .and_then(|tab| tab.active_terminal_mut())
+        {
+            let buf = term.grid_mut().active_mut();
+            let target = (buf.global_row(row), col);
+            self.has_dragged_selection |= anchor != target;
+            buf.extend_selection_to(anchor, target);
+            self.request_redraw();
+        }
+    }
+
     /// Request a window repaint and record that a redraw is queued so
     /// `about_to_wait` can ensure the event loop wakes immediately if the request
     /// was made after `winit` already drained `pending_redraw` for the current pass.

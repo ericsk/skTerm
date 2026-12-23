@@ -611,7 +611,7 @@ pub enum SelectionMode {
     Block,
 }
 
-/// Active text selection range
+/// Inclusive selection in global rows (scrollback followed by the live grid).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
     pub start: (usize, usize), // (row, col)
@@ -1420,23 +1420,28 @@ impl ScreenBuffer {
         }
     }
 
-    pub fn get_visible_row(&self, screen_row: usize) -> Option<&Row> {
-        if self.scroll_offset == 0 {
-            self.grid.get(screen_row)
+    /// Map a viewport row to the same coordinate space used by selection and search.
+    pub fn global_row(&self, screen_row: usize) -> usize {
+        self.scrollback
+            .len()
+            .saturating_sub(self.scroll_offset)
+            .saturating_add(screen_row)
+    }
+
+    fn last_global_row(&self) -> usize {
+        (self.scrollback.len() + self.grid.len()).saturating_sub(1)
+    }
+
+    fn get_global_row(&self, row: usize) -> Option<&Row> {
+        if row < self.scrollback.len() {
+            self.scrollback.get(row)
         } else {
-            let total_history = self.scrollback.len();
-            if self.scroll_offset > total_history {
-                return self.grid.get(screen_row);
-            }
-            let history_start_idx = total_history - self.scroll_offset;
-            let virtual_idx = history_start_idx + screen_row;
-            if virtual_idx < total_history {
-                self.scrollback.get(virtual_idx)
-            } else {
-                let grid_idx = virtual_idx - total_history;
-                self.grid.get(grid_idx)
-            }
+            self.grid.get(row - self.scrollback.len())
         }
+    }
+
+    pub fn get_visible_row(&self, screen_row: usize) -> Option<&Row> {
+        self.get_global_row(self.global_row(screen_row))
     }
 
     pub fn extract_selected_text(&self) -> String {
@@ -1448,8 +1453,8 @@ impl ScreenBuffer {
         let (start, end) = sel.normalized();
         let mut result = String::new();
 
-        for r_idx in start.0..=end.0 {
-            if let Some(row) = self.get_visible_row(r_idx) {
+        for r_idx in start.0..=end.0.min(self.last_global_row()) {
+            if let Some(row) = self.get_global_row(r_idx) {
                 if row.cells.is_empty() {
                     continue;
                 }
@@ -1654,6 +1659,8 @@ impl ScreenBuffer {
                 // scrollback is off -- the row we just removed.
                 let mut blank = if self.max_scrollback > 0 {
                     let recycled = if self.scrollback.len() >= self.max_scrollback {
+                        // Eviction shifts global indices; never copy different rows at stale indices.
+                        self.selection = None;
                         self.scrollback.pop_front()
                     } else {
                         None
@@ -2427,6 +2434,9 @@ impl ScreenBuffer {
                 // Per xterm / Ghostty spec, CSI 3 J clears scrollback history ONLY,
                 // leaving the visible screen intact.
                 let had_scrollback = !self.scrollback.is_empty() || self.scroll_offset != 0;
+                if had_scrollback {
+                    self.selection = None;
+                }
                 self.scrollback.clear();
                 self.scroll_offset = 0;
                 let prev_len = self.images.len();
@@ -2500,7 +2510,7 @@ impl ScreenBuffer {
         self.cursor.pending_wrap = false;
     }
 
-    /// Compute the `(start, end)` cell coordinates of the word at `(row, col)`,
+    /// Compute the `(start, end)` global cell coordinates of the word at `(row, col)`,
     /// expanding across soft-wrapped rows (`is_wrapped == true`).
     pub fn word_bounds_at(&self, row: usize, col: usize) -> ((usize, usize), (usize, usize)) {
         let is_word_char = |c: char| -> bool {
@@ -2511,7 +2521,7 @@ impl ScreenBuffer {
                 )
         };
 
-        let Some(r) = self.get_visible_row(row) else {
+        let Some(r) = self.get_global_row(row) else {
             return ((row, col), (row, col));
         };
         if r.cells.is_empty() {
@@ -2538,7 +2548,7 @@ impl ScreenBuffer {
         loop {
             if start_col > 0 {
                 let prev_col = start_col - 1;
-                let r_ref = self.get_visible_row(start_row).unwrap();
+                let r_ref = self.get_global_row(start_row).unwrap();
                 let check_col = if prev_col > 0
                     && r_ref.cells[prev_col]
                         .flags
@@ -2558,7 +2568,7 @@ impl ScreenBuffer {
                     break;
                 }
             } else if start_row > 0 {
-                if let Some(prev_r) = self.get_visible_row(start_row - 1) {
+                if let Some(prev_r) = self.get_global_row(start_row - 1) {
                     if prev_r.is_wrapped && !prev_r.cells.is_empty() {
                         let mut prev_col = prev_r.cells.len() - 1;
                         if prev_col > 0
@@ -2603,12 +2613,12 @@ impl ScreenBuffer {
             };
 
         loop {
-            let r_ref = self.get_visible_row(end_row).unwrap();
+            let r_ref = self.get_global_row(end_row).unwrap();
             if end_col + 1 < r_ref.cells.len() {
                 let next_col = end_col + 1;
                 if r_ref.cells[next_col].flags.contains(CellFlags::WRAP_SPACER) {
-                    if r_ref.is_wrapped && end_row + 1 < self.rows {
-                        if let Some(next_r) = self.get_visible_row(end_row + 1) {
+                    if r_ref.is_wrapped && end_row < self.last_global_row() {
+                        if let Some(next_r) = self.get_global_row(end_row + 1) {
                             if !next_r.cells.is_empty() {
                                 let cell = &next_r.cells[0];
                                 if !cell.flags.contains(CellFlags::WRAP_SPACER)
@@ -2643,8 +2653,8 @@ impl ScreenBuffer {
                         break;
                     }
                 }
-            } else if r_ref.is_wrapped && end_row + 1 < self.rows {
-                if let Some(next_r) = self.get_visible_row(end_row + 1) {
+            } else if r_ref.is_wrapped && end_row < self.last_global_row() {
+                if let Some(next_r) = self.get_global_row(end_row + 1) {
                     if !next_r.cells.is_empty() {
                         let cell = &next_r.cells[0];
                         if !cell.flags.contains(CellFlags::WRAP_SPACER)
@@ -2672,13 +2682,13 @@ impl ScreenBuffer {
         ((start_row, start_col), (end_row, end_col))
     }
 
-    /// Compute the `(start, end)` cell coordinates of the full logical line at `row`,
+    /// Compute the `(start, end)` global cell coordinates of the full logical line at `row`,
     /// expanding across soft-wrapped rows (`is_wrapped == true`).
     pub fn line_bounds_at(&self, row: usize) -> ((usize, usize), (usize, usize)) {
-        let mut start_row = row.min(self.rows.saturating_sub(1));
+        let mut start_row = row.min(self.last_global_row());
         while start_row > 0 {
             if self
-                .get_visible_row(start_row - 1)
+                .get_global_row(start_row - 1)
                 .is_some_and(|r| r.is_wrapped)
             {
                 start_row -= 1;
@@ -2687,9 +2697,9 @@ impl ScreenBuffer {
             }
         }
 
-        let mut end_row = row.min(self.rows.saturating_sub(1));
-        while end_row + 1 < self.rows {
-            if self.get_visible_row(end_row).is_some_and(|r| r.is_wrapped) {
+        let mut end_row = row.min(self.last_global_row());
+        while end_row < self.last_global_row() {
+            if self.get_global_row(end_row).is_some_and(|r| r.is_wrapped) {
                 end_row += 1;
             } else {
                 break;
@@ -2702,13 +2712,13 @@ impl ScreenBuffer {
 
     /// Select the word at visible row and column (Double-click behavior).
     pub fn select_word_at(&mut self, row: usize, col: usize) {
-        let (start, end) = self.word_bounds_at(row, col);
+        let (start, end) = self.word_bounds_at(self.global_row(row), col);
         self.selection = Some(Selection::new(start, end, SelectionMode::Word));
     }
 
     /// Select the entire logical line spanning `row` (Triple-click behavior).
     pub fn select_line_at(&mut self, row: usize) {
-        let (start, end) = self.line_bounds_at(row);
+        let (start, end) = self.line_bounds_at(self.global_row(row));
         self.selection = Some(Selection::new(start, end, SelectionMode::Line));
     }
 
@@ -2726,13 +2736,13 @@ impl ScreenBuffer {
             .unwrap_or(self.rows.saturating_sub(1));
         let last_col = self.cols.saturating_sub(1);
         self.selection = Some(Selection::new(
-            (0, 0),
-            (last_non_empty_row, last_col),
+            (self.global_row(0), 0),
+            (self.global_row(last_non_empty_row), last_col),
             SelectionMode::Line,
         ));
     }
 
-    /// Update the active selection when dragging from `anchor` to `target`,
+    /// Update the active selection between global cells `anchor` and `target`,
     /// preserving word and logical-line boundaries for `Word` and `Line` modes.
     pub fn extend_selection_to(&mut self, anchor: (usize, usize), target: (usize, usize)) {
         let Some(mode) = self.selection.as_ref().map(|s| s.mode) else {
@@ -3469,6 +3479,33 @@ mod tests {
             }
             buf.grid[row].cells[i].c = c;
         }
+    }
+
+    #[test]
+    fn selection_spans_pages_in_both_directions() {
+        let mut buf = ScreenBuffer::new(2, 8, 10);
+        for text in ["skip", "first", "middle", "nextline"] {
+            put_line(&mut buf, 0, text);
+            buf.scroll_up(1);
+        }
+        put_line(&mut buf, 0, "last");
+        put_line(&mut buf, 1, "skip");
+        let bottom = (buf.global_row(0), 2);
+        buf.scroll_display(4);
+        let top = (buf.global_row(1), 2);
+        for (anchor, target) in [(top, bottom), (bottom, top)] {
+            buf.selection = Some(Selection::new(anchor, anchor, SelectionMode::Simple));
+            buf.extend_selection_to(anchor, target);
+            assert_eq!(buf.extract_selected_text(), "rst\nmiddle\nnextline\nlas");
+            buf.scroll_display(if anchor == top { -4 } else { 4 });
+            assert_eq!(buf.extract_selected_text(), "rst\nmiddle\nnextline\nlas");
+        }
+        buf.scroll_display(-4);
+        buf.select_all();
+        assert_eq!(buf.extract_selected_text(), "last\nskip");
+        buf.scrollback.back_mut().unwrap().is_wrapped = true;
+        buf.select_line_at(0);
+        assert_eq!(buf.extract_selected_text(), "nextlinelast");
     }
 
     // ---------------------------------------------------------------- URL detection

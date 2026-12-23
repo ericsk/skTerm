@@ -2438,10 +2438,7 @@ impl TermRenderer {
                 contrast_cursor_fg(pane_theme.cursor_color, pane_theme.default_bg);
             let mut drew_focused_block_cursor = false;
 
-            let top_global_row = active_buf
-                .scrollback
-                .len()
-                .saturating_sub(active_buf.scroll_offset);
+            let top_global_row = active_buf.global_row(0);
 
             for r_idx in 0..active_buf.rows {
                 let y = py + self.padding_y + (r_idx as f32 * cell_h);
@@ -2511,7 +2508,7 @@ impl TermRenderer {
                         let is_selected = active_buf
                             .selection
                             .as_ref()
-                            .map(|s| s.contains(r_idx, c_idx))
+                            .map(|s| s.contains(global_row, c_idx))
                             .unwrap_or(false);
 
                         let is_hovered_link = hovered_link_id.is_some()
