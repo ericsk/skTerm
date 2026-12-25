@@ -103,12 +103,21 @@ mkdir -p "${DMG_STAGING_DIR}"
 cp -R "${BUNDLE_DIR}" "${DMG_STAGING_DIR}/${APP_NAME}"
 ln -s /Applications "${DMG_STAGING_DIR}/Applications"
 
-hdiutil create \
-    -volname "skTerm" \
-    -srcfolder "${DMG_STAGING_DIR}" \
-    -ov \
-    -format UDZO \
-    "${DMG_PATH}"
+DISKUTIL_CREATE_HELP="$(diskutil image create from --help 2>&1 || true)"
+if [[ "${DISKUTIL_CREATE_HELP}" == *"--volumeName"* ]]; then
+    diskutil image create from \
+        --volumeName "skTerm" \
+        --format UDZO \
+        "${DMG_STAGING_DIR}" \
+        "${DMG_PATH}"
+else
+    hdiutil create \
+        -volname "skTerm" \
+        -srcfolder "${DMG_STAGING_DIR}" \
+        -ov \
+        -format UDZO \
+        "${DMG_PATH}"
+fi
 
 rm -rf "${DMG_STAGING_DIR}"
 
